@@ -4,7 +4,7 @@
 
 Keeps every Discord account you add online from one Nighty tab, with per-token status controls.
 
-[![script version](https://img.shields.io/badge/script%20version-0.0.10-5865F2?style=flat-square)](./tokenutils.py)
+[![script version](https://img.shields.io/badge/script%20version-0.0.11-5865F2?style=flat-square)](./tokenutils.py)
 [![NightyScript](https://img.shields.io/badge/NightyScript-5.1-111827?style=flat-square)](https://github.com/aboveproof/nighty-docs)
 [![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://github.com/aboveproof/nighty-docs/blob/main/docs/python-runtime.md)
 [![License](https://img.shields.io/badge/license-MIT-227c57?style=flat-square)](./LICENSE)
