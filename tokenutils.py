@@ -20,6 +20,19 @@
 #   Enable/Disable, details menu. Both new fields persist and default to
 #   desktop/default for old records. Shown read-only in the account info modal.
 
+# --- V0.0.11 ---
+# - Custom status now applied via the real Discord settings API
+#   (PATCH /users/@me/settings) instead of transient op3 activities. The old
+#   op3 type-4 activity was accepted by the gateway but never persisted
+#   (GET /users/@me/settings read back custom_status: null). The settings PATCH
+#   persists server-side and no longer needs the gateway to be online.
+# - Unicode emoji persist via emoji_name (verified live). Guild/custom emoji
+#   send emoji_id + the raw emoji_name (the real client format); Discord gates
+#   these behind Nitro and drops the emoji fields for non-Nitro accounts (the
+#   text still sticks) - verified live against a usable guild emoji.
+# - Presence activities are now always [] (custom status no longer rides in the
+#   IDENTIFY/RESUME/status presence); the online/idle/dnd presence re-send stays.
+
 # --- V0.0.9 ---
 # - Fix: on fresh installs the tab showed raw NTU::{...} placeholder text
 #   instead of the custom cards. The UI bootstrap was sent before the webview
@@ -153,7 +166,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.10"
+    SCRIPT_VERSION = "0.0.11"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -466,19 +479,6 @@ def token_utils_script():
             cleaned["animated"] = bool(emoji.get("animated"))
         return cleaned
 
-    def custom_status_activities(text, emoji):
-        """Presence activities list for a stored custom status ([] when unset)."""
-        text = str(text or "").strip()[:CUSTOM_STATUS_MAX]
-        emoji = clean_status_emoji(emoji)
-        if not text and emoji is None:
-            return []
-        activity = {"type": 4, "name": "Custom Status"}
-        if text:
-            activity["state"] = text
-        if emoji is not None:
-            activity["emoji"] = emoji
-        return [activity]
-
     def custom_status_label(text, emoji):
         """Short row label such as "🎮 Playing Nighty" or ":blob: brb"."""
         text = str(text or "").strip()
@@ -517,6 +517,64 @@ def token_utils_script():
         if json_body:
             headers["Content-Type"] = "application/json"
         return headers
+
+    async def apply_custom_status_rest(
+        token_value,
+        text,
+        emoji_payload,
+        platform="desktop",
+        device_vendor_id=None,
+        tls_profile="default",
+    ):
+        """Apply (or clear) a custom status the way the real Discord client does:
+        PATCH /users/@me/settings with {"custom_status": {...}}. Verified live to
+        persist server-side (the old op 3 type-4 activity was accepted by the
+        gateway but read back null from GET /users/@me/settings). Unicode emoji
+        ride in emoji_name as the raw emoji; guild/custom emoji send emoji_id +
+        the raw emoji_name (Discord gates those behind Nitro and drops the emoji
+        fields for non-Nitro accounts while keeping the text). An empty text with
+        no emoji clears the status (custom_status: null). Does not need the
+        gateway. Uses its own 12s ClientSession with the account's platform/TLS
+        fingerprint and closes it. Returns (ok, http_status, error_message)."""
+        text = str(text or "").strip()[:CUSTOM_STATUS_MAX]
+        emoji = clean_status_emoji(emoji_payload)
+        if not text and emoji is None:
+            custom_status = None
+        else:
+            custom_status = {"text": text or None, "expires_at": None}
+            if emoji is not None:
+                custom_status["emoji_name"] = emoji["name"]
+                custom_status["emoji_id"] = emoji["id"] if emoji.get("id") else None
+        headers = build_discord_rest_headers(
+            token_value, platform=platform, json_body=True, device_vendor_id=device_vendor_id
+        )
+        tls_ctx = build_tls_context(tls_profile)
+        timeout = aiohttp.ClientTimeout(total=12)
+        body = json.dumps({"custom_status": custom_status})
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.patch(
+                    "https://discord.com/api/v10/users/@me/settings",
+                    headers=headers,
+                    data=body,
+                    allow_redirects=False,
+                    ssl=tls_ctx,
+                ) as response:
+                    status = response.status
+                    if status == 200:
+                        return True, status, ""
+                    message = ""
+                    try:
+                        payload = await response.json(content_type=None)
+                        if isinstance(payload, dict):
+                            message = str(payload.get("message") or "")
+                    except Exception:
+                        message = ""
+                    return False, status, message or f"Discord returned HTTP {status}."
+        except asyncio.TimeoutError:
+            return False, 0, "Request timed out."
+        except Exception as error:
+            return False, 0, str(error)
 
     async def verify_token(token_value, platform="desktop", device_vendor_id=None, tls_profile="default"):
         """Verify a token via REST GET /users/@me before saving or opening the
@@ -2275,9 +2333,10 @@ def token_utils_script():
             return {
                 "status": status_value,
                 "since": int(time.time() * 1000) if status_value == "idle" else 0,
-                # The stored custom status rides in every presence (IDENTIFY,
-                # status changes, reconnects) so it is never dropped.
-                "activities": custom_status_activities(self.custom_status_text, self.custom_status_emoji),
+                # Custom status is applied via the REST settings API
+                # (apply_custom_status_rest), not presence activities, so it no
+                # longer rides in IDENTIFY/RESUME/status presence.
+                "activities": [],
                 "afk": status_value == "idle",
             }
 
@@ -2290,16 +2349,6 @@ def token_utils_script():
                     return True
                 except Exception as error:
                     print(f"{LOG_PREFIX} Could not update presence for {self.name}: {error}", type_="ERROR")
-            return False
-
-        async def send_custom_status(self, text, emoji):
-            """Store the custom status and push the full presence (op 3) when
-            the session is live. Offline sessions apply it on the next
-            IDENTIFY/RESUME presence."""
-            self.custom_status_text = str(text or "").strip()[:CUSTOM_STATUS_MAX]
-            self.custom_status_emoji = clean_status_emoji(emoji)
-            if self.ws is not None and not self.ws.closed and self.online:
-                return await self.send_presence()
             return False
 
         # ---- platform / TLS fingerprint ----
@@ -2691,8 +2740,10 @@ def token_utils_script():
                             self._reconnect_attempts = 0
                             self._login_timeouts = 0
                             self._set_conn("Ready")
-                            # RESUME (op 6) carries no presence: re-send it so a
-                            # status/custom status changed while parked applies.
+                            # RESUME (op 6) carries no presence: re-send the
+                            # online/idle/dnd status so a change made while parked
+                            # applies. (Custom status no longer rides in presence;
+                            # it is applied over REST - apply_custom_status_rest.)
                             safe_create_task(self.send_presence())
                         elif op == 7:
                             self._set_conn("Reconnecting")
@@ -3111,22 +3162,38 @@ def token_utils_script():
             _popup_error(popup_id, "Could not save the token file. Try again.", add_label="Save")
             tab.toast("Not saved", "Could not save the token file. Try again.", "ERROR")
             return
+        # Apply through the real Discord mechanism: PATCH /users/@me/settings.
+        # This persists server-side (unlike the old transient op3 activity) and
+        # does not need the gateway to be connected.
+        try:
+            ok, status_code, err = await apply_custom_status_rest(
+                record.get("token"),
+                text,
+                emoji_payload,
+                platform=normalize_platform(record.get("platform")),
+                device_vendor_id=str(record.get("device_vendor_id") or "") or None,
+                tls_profile=normalize_tls_profile(record.get("tls_profile")),
+            )
+        except Exception as error:
+            print(f"{LOG_PREFIX} Could not apply custom status for {record.get('name')}: {error}", type_="ERROR")
+            ok, status_code, err = False, 0, str(error)
+        # Keep a live session's in-memory fields in step with the saved record.
         session = sessions.get(tid)
-        applied = False
         if session is not None:
-            try:
-                applied = await session.send_custom_status(text, emoji_payload)
-            except Exception as error:
-                print(f"{LOG_PREFIX} Could not push custom status for {session.name}: {error}", type_="ERROR")
+            session.custom_status_text = text[:CUSTOM_STATUS_MAX]
+            session.custom_status_emoji = clean_status_emoji(emoji_payload)
+        if not ok:
+            where = f" (HTTP {status_code})" if status_code else ""
+            detail = err or "Discord rejected the request."
+            _popup_error(popup_id, f"Discord did not apply the status{where}: {detail}", add_label="Save")
+            tab.toast("Not applied", detail, "ERROR")
+            return
         _close_popup(popup_id)
         _ui_refresh()
         if clearing:
-            detail = "Removed from this account." if applied or session is None else "Removed. Discord updates when the account is online."
-            tab.toast("Custom status cleared", detail, "SUCCESS" if applied else "INFO")
-        elif applied:
-            tab.toast("Custom status set", f"{custom_status_label(text, emoji_payload)} is now live.", "SUCCESS")
+            tab.toast("Custom status cleared", "Removed from this account.", "SUCCESS")
         else:
-            tab.toast("Custom status saved", "Saved. It goes live when the account is online.", "INFO")
+            tab.toast("Custom status set", f"{custom_status_label(text, emoji_payload)} is now live.", "SUCCESS")
 
     def token_utils_set_status(popup_id, account_id, emoji, custom_emoji, text):
         safe_create_task(_do_set_custom_status(popup_id, account_id, emoji, custom_emoji, text))
