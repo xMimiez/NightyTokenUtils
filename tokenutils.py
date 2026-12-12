@@ -1,5 +1,15 @@
-# Token Utils V0.0.8 - multi-account session/presence manager for Nighty
+# Token Utils V0.0.9 - multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
+
+# --- V0.0.9 ---
+# - Fix: on fresh installs the tab showed raw NTU::{...} placeholder text
+#   instead of the custom cards. The UI bootstrap was sent before the webview
+#   was ready, and the socket "connect" recovery hook was overwritten by other
+#   connect handlers (python-socketio keeps only one per event).
+# - The connect hook now uses the shared multi-listener socketio registry and
+#   re-boots the custom UI once per new socket session.
+# - Fallback: the idempotent UI bootstrap is re-sent every 5s for the first
+#   2 minutes after load, then every 30s, so the tab heals even with no socket event.
 
 # --- V0.0.8 ---
 # - Custom status: the per-row "Set Status" button opens a popup with Emoji,
@@ -123,7 +133,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.8"
+    SCRIPT_VERSION = "0.0.9"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -1397,31 +1407,194 @@ def token_utils_script():
     # reconnected and lost its browser-side runtime.
     ui_state = {"push_live": None, "push_rows": None}
 
+    def reeval_core():
+        """Re-send the CUI bootstrap and repaint live data. Raises on failure.
+        Idempotent: JS_CUI installs once (version check), later runs only
+        refresh templates and re-scan for NTU:: placeholders."""
+        evaluate_js(build_cui_bootstrap_js(include_helpers=True))
+        if callable(ui_state["push_live"]):
+            ui_state["push_live"]()
+        if callable(ui_state["push_rows"]):
+            ui_state["push_rows"]()
+
     def reeval():
         try:
-            evaluate_js(build_cui_bootstrap_js(include_helpers=True))
-            if callable(ui_state["push_live"]):
-                ui_state["push_live"]()
-            if callable(ui_state["push_rows"]):
-                ui_state["push_rows"]()
+            reeval_core()
         except Exception as error:
             print(f"{LOG_PREFIX} Could not restore the custom UI after reload: {error}", type_="ERROR")
 
-    # A page refresh wipes the browser runtime. One trampoline is registered for
-    # the life of the process and always calls the newest script load.
+    # A page refresh (or the first page load after Nighty boots) needs the
+    # browser runtime installed again. bot._ntu_ui_reconnect always points at
+    # the newest script load; older loads' trampolines call it too.
     bot._ntu_ui_reconnect = reeval
+
+    # python-socketio keeps ONE handler per event, so a plain
+    # socketio.on("connect") is silently replaced by Nighty core or any other
+    # script. Use the shared multi-listener registry (same convention as
+    # VC Manager / CustomUI: socketio._event_registry +
+    # socketio._is_multi_listener_patched) so every connect handler runs.
+    def ntu_install_multi_listener():
+        if getattr(socketio, "_is_multi_listener_patched", False) or isinstance(
+            getattr(socketio, "_event_registry", None), dict
+        ):
+            return  # Another script (or an earlier load) already patched it.
+        plain_on = socketio.on
+        registry = {}
+
+        def ntu_dispatcher_for(key, message):
+            def ntu_dispatch(*args, **kwargs):
+                for h in list(socketio._event_registry.get(key, ())):
+                    try:
+                        ps = inspect.signature(h).parameters.values()
+                        va = any(p.kind == p.VAR_POSITIONAL for p in ps)
+                        vk = any(p.kind == p.VAR_KEYWORD for p in ps)
+                        n = sum(1 for p in ps if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD))
+                        names = {p.name for p in ps}
+                        h(
+                            *(args if va else args[:n]),
+                            **(kwargs if vk else {a: b for a, b in kwargs.items() if a in names}),
+                        )
+                    except Exception as error:
+                        print(f"SIO Registry: Error running listener for '{message}': {error}", type_="ERROR")
+            return ntu_dispatch
+
+        def ntu_patched_on(message, namespace=None):
+            def deco(func):
+                k = (message, namespace)
+                if k not in socketio._event_registry:
+                    socketio._event_registry[k] = []
+                    dispatch = ntu_dispatcher_for(k, message)
+                    if namespace:
+                        plain_on(message, namespace=namespace)(dispatch)
+                    else:
+                        plain_on(message)(dispatch)
+                if getattr(func, "_is_cui_con", False):
+                    socketio._event_registry[k] = [
+                        h for h in socketio._event_registry[k] if not getattr(h, "_is_cui_con", False)
+                    ]
+                if func not in socketio._event_registry[k]:
+                    socketio._event_registry[k].append(func)
+                return func
+            return deco
+
+        # Carry over a connect handler registered before the patch (Flask-SocketIO
+        # wraps handlers with functools.wraps, so __wrapped__ is the original).
+        # Without this, installing our dispatcher would evict Nighty core's own
+        # connect handler. Best effort: unknown internals are left alone.
+        existing = []
+        try:
+            server = getattr(socketio, "server", None)
+            server_handlers = getattr(server, "handlers", None)
+            if isinstance(server_handlers, dict):
+                h = (server_handlers.get("/") or {}).get("connect")
+                if callable(h):
+                    existing.append(getattr(h, "__wrapped__", None))
+            if not existing:
+                for entry in list(getattr(socketio, "handlers", None) or ()):
+                    if isinstance(entry, tuple) and len(entry) >= 3 and entry[0] == "connect" and entry[2] in (None, "/"):
+                        existing.append(getattr(entry[1], "__wrapped__", None))
+        except Exception:
+            existing = []
+        existing = [
+            h for h in existing
+            if callable(h) and getattr(h, "__name__", "") != "ntu_ui_connect_trampoline"
+        ]
+
+        socketio._event_registry = registry
+        socketio.on = ntu_patched_on
+        socketio._is_multi_listener_patched = True
+        socketio._is_ntu_multi_listener_patched = True
+        if existing:
+            registry[("connect", None)] = []
+            plain_on("connect")(ntu_dispatcher_for(("connect", None), "connect"))
+            for h in existing:
+                if h not in registry[("connect", None)]:
+                    registry[("connect", None)].append(h)
+
+    conn_state = getattr(bot, "_ntu_ui_conn_state", None)
+    if not isinstance(conn_state, dict):
+        conn_state = {"sid": None, "last": 0.0}
+        bot._ntu_ui_conn_state = conn_state
+
+    def ntu_ui_on_connect(*_args):
+        """Re-boot the CUI runtime once per NEW socket session."""
+        try:
+            from flask import request
+            sid = request.sid
+        except Exception:
+            sid = None
+        now = time.monotonic()
+        if sid is not None:
+            if sid == conn_state["sid"]:
+                return
+            conn_state["sid"] = sid
+        elif now - conn_state["last"] < 2.0:
+            return
+        conn_state["last"] = now
+        handler = getattr(bot, "_ntu_ui_reconnect", None)
+        if callable(handler):
+            handler()
+
+    ntu_ui_on_connect._ntu_ui_con = True
+
     try:
-        if not getattr(bot, "_ntu_ui_connect_registered", False):
-            def ntu_ui_connect_trampoline(*args, **kwargs):
-                handler = getattr(bot, "_ntu_ui_reconnect", None)
-                if handler:
-                    handler()
-            socketio.on("connect")(ntu_ui_connect_trampoline)
-            bot._ntu_ui_connect_registered = True
+        ntu_install_multi_listener()
+        reg = getattr(socketio, "_event_registry", None)
+        if isinstance(reg, dict):
+            # Drop this script's handlers from earlier loads (including the
+            # V0.0.8 trampoline) so a reload never stacks duplicate reboots.
+            for k in list(reg):
+                if k[0] == "connect":
+                    reg[k] = [
+                        h for h in reg[k]
+                        if not getattr(h, "_ntu_ui_con", False)
+                        and getattr(h, "__name__", "") != "ntu_ui_connect_trampoline"
+                    ]
+        socketio.on("connect")(ntu_ui_on_connect)
+        bot._ntu_ui_connect_registered = True
     except NameError:
         pass
     except Exception as error:
         print(f"{LOG_PREFIX} Could not register UI reconnect hook: {error}", type_="ERROR")
+
+    # Fallback for when no connect event ever reaches us (the webview was not
+    # ready when the script loaded and the socket hook was missed): re-send the
+    # idempotent bootstrap every 5s for the first 2 minutes, then every 30s.
+    # Rows are only re-pushed when the rendered pager is missing or stale, so a
+    # healthy tab is never rebuilt under the user (open selects stay open).
+    def heal_once():
+        evaluate_js(build_cui_bootstrap_js(include_helpers=True))
+        if callable(ui_state["push_live"]):
+            ui_state["push_live"]()
+        evaluate_js(
+            "(function(id, rows){"
+            "var A = window.ntuAccounts; if (!A || !A.update) return;"
+            "var root = document.getElementById(id); if (!root) return;"
+            "var s = A.states && A.states[id];"
+            "var body = root.querySelector('[data-ntu-rows]');"
+            "if (s && body && body.childNodes.length &&"
+            " root.dataset.ntuSig === JSON.stringify(rows) + '|' + (s.page || 0)) return;"
+            "A.update(id, rows);"
+            "})(" + json.dumps(ACCOUNTS_PAGER_ID) + ", " + json.dumps(account_rows_payload()) + ")"
+        )
+
+    async def ui_bootstrap_heal_loop():
+        started = time.monotonic()
+        last_error_at = 0.0
+        while getattr(bot, runtime_key, None) is runtime_state:
+            elapsed = time.monotonic() - started
+            await asyncio.sleep(5 if elapsed < 120 else 30)
+            if getattr(bot, runtime_key, None) is not runtime_state:
+                return
+            try:
+                heal_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                now = time.monotonic()
+                if now - last_error_at >= 60:
+                    last_error_at = now
+                    print(f"{LOG_PREFIX} UI bootstrap re-injection failed: {error}", type_="ERROR")
 
     # ==================== CUI DISPLAY ELEMENTS ====================
     @cui_new(type="element")
@@ -3129,6 +3302,7 @@ def token_utils_script():
     tab.render()
     push_live_state()
     update_account_rows()
+    safe_create_task(ui_bootstrap_heal_loop())
     start_update_check()
     init_sessions()
 
