@@ -1,6 +1,14 @@
-# Token Utils V0.0.2 - multi-account session/presence manager for Nighty
+# Token Utils V0.0.3 - multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
 
+# --- V0.0.3 ---
+# - Fix: tokens dying after disable/re-enable. Disabling now parks the
+#   session (socket closed, session_id/sequence kept) and re-enabling
+#   RESUMEs the gateway session (op 6) instead of sending a fresh
+#   IDENTIFY — Discord's anti-abuse invalidates tokens that re-identify
+#   in quick succession. Session ids persist across Nighty restarts, so
+#   a reload resumes too.
+#
 # --- V0.0.2 ---
 # - Removed platform spoofing (Android/iOS/Web/Xbox/PS/VR): Discord now detects
 #   spoofed platforms and invalidates the tokens. Every session identifies as
@@ -66,7 +74,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.2"
+    SCRIPT_VERSION = "0.0.3"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -147,18 +155,19 @@ def token_utils_script():
         return task
 
     # Retire gateway sessions left by the previous load. A reload is not an
-    # instruction to disconnect, but the old websockets must be released; the
-    # fresh load reconnects every enabled account below.
+    # instruction to disconnect: the socket is closed but session_id and
+    # sequence are kept on the record so the fresh load RESUMEs (op 6)
+    # instead of re-identifying, which Discord's anti-abuse punishes.
     async def retire_previous_session(previous_session):
         try:
             previous_session._closing = True
-            for task_name in ("heartbeat_task", "listener_task", "reconnect_task", "watchdog_task"):
+            for task_name in ("heartbeat_task", "listener_task", "reconnect_task", "watchdog_task", "login_timeout_task"):
                 task = getattr(previous_session, task_name, None)
                 if task and hasattr(task, "done") and not task.done():
                     task.cancel()
             previous_ws = getattr(previous_session, "ws", None)
             if previous_ws and not previous_ws.closed:
-                await previous_ws.close()
+                await previous_ws.close(code=4000)
             previous_http = getattr(previous_session, "http_session", None)
             if previous_http and not previous_http.closed:
                 await previous_http.close()
@@ -1534,9 +1543,12 @@ def token_utils_script():
 
             self.ws = None
             self.http_session = None
-            self.session_id = None
-            self.resume_gateway_url = None
-            self.sequence = None
+            self.session_id = str(record.get("session_id") or "") or None
+            self.resume_gateway_url = str(record.get("resume_gateway_url") or "") or None
+            try:
+                self.sequence = int(record.get("sequence")) if record.get("sequence") is not None else None
+            except (TypeError, ValueError):
+                self.sequence = None
 
             self.listener_task = None
             self.heartbeat_task = None
@@ -1598,6 +1610,8 @@ def token_utils_script():
             self.sequence = None
             self.resume_gateway_url = None
             self._resume_on_hello = False
+            if self.record_id:
+                update_saved_token(self.record_id, session_id="", sequence="", resume_gateway_url="")
 
         def _gateway_transport_alive(self):
             listener_alive = bool(self.listener_task and not self.listener_task.done())
@@ -1666,7 +1680,10 @@ def token_utils_script():
                 username=self.username,
                 display_name=self.display_name,
                 avatar_url=self.avatar_url,
-                            )
+                session_id=self.session_id or "",
+                sequence=self.sequence if self.sequence is not None else "",
+                resume_gateway_url=self.resume_gateway_url or "",
+            )
             self._set_conn("Ready")
 
         # ---- gateway handshake ----
@@ -2008,20 +2025,56 @@ def token_utils_script():
                     self._retry_delay = None
                     self._schedule_reconnect(delay)
 
-        async def close(self):
-            self._closing = True
-            for task in (self.heartbeat_task, self.listener_task, self.reconnect_task, self.watchdog_task, self.login_timeout_task):
-                if task and not task.done():
-                    task.cancel()
-            if self.ws and not self.ws.closed:
-                try:
-                    await self.ws.close(code=1000, message=b"closing")
-                except Exception as error:
-                    print(f"{LOG_PREFIX} Could not close gateway for {self.name}: {error}", type_="ERROR")
-            if self.http_session and not self.http_session.closed:
-                await self.http_session.close()
-            self.http_session = None
-            self.conn_status = "Closed"
+    async def close(self):
+        self._closing = True
+        for task in (self.heartbeat_task, self.listener_task, self.reconnect_task, self.watchdog_task, self.login_timeout_task):
+            if task and not task.done():
+                task.cancel()
+        if self.ws and not self.ws.closed:
+            try:
+                await self.ws.close(code=1000, message=b"closing")
+            except Exception as error:
+                print(f"{LOG_PREFIX} Could not close gateway for {self.name}: {error}", type_="ERROR")
+        if self.http_session and not self.http_session.closed:
+            await self.http_session.close()
+        self.http_session = None
+        self.conn_status = "Closed"
+
+    async def park(self):
+        """Close the socket but keep session_id/sequence for a future RESUME.
+
+        Used when an account is disabled: the row goes offline, but
+        re-enabling resumes the gateway session (op 6) instead of
+        re-identifying, which Discord's anti-abuse punishes."""
+        self._closing = True
+        self._cancel_login_timeout()
+        for task in (self.heartbeat_task, self.listener_task, self.reconnect_task, self.watchdog_task):
+            if task and not task.done():
+                task.cancel()
+        if self.ws and not self.ws.closed:
+            try:
+                await self.ws.close(code=4000, message=b"parked")
+            except Exception as error:
+                print(f"{LOG_PREFIX} Could not park gateway for {self.name}: {error}", type_="ERROR")
+        self.ws = None
+        if self.http_session and not self.http_session.closed:
+            await self.http_session.close()
+        self.http_session = None
+        self._resume_on_hello = bool(self.session_id and self.sequence is not None)
+        self.conn_status = "Disabled"
+        self._reconnect_attempts = 0
+        self._retry_delay = None
+        _ui_refresh()
+
+    def wake(self):
+        """Re-enable after park(): resume the stored gateway session."""
+        self._closing = False
+        self._terminal_failure = False
+        self._starting = False
+        self._reconnect_attempts = 0
+        self._retry_delay = None
+        self._resume_on_hello = bool(self.session_id and self.sequence is not None)
+        safe_create_task(self.start_gateway())
 
     # ==================== SESSION MANAGEMENT ====================
     def start_session(record):
@@ -2035,6 +2088,8 @@ def token_utils_script():
             return None
         old = sessions.get(tid)
         if old is not None:
+            # Only fully close when replacing with a fresh session (e.g. token
+            # re-added); normal enable/disable goes through park()/wake().
             safe_create_task(old.close())
         session = AccountSession(record.get("token"), record)
         sessions[tid] = session
@@ -2042,9 +2097,14 @@ def token_utils_script():
         return session
 
     async def stop_session(tid, offline=True):
-        """Appear offline (best effort) then close and drop the session."""
+        """Appear offline (best effort) then park the session for RESUME.
+
+        The session object is kept (with its session_id and sequence) so a
+        later re-enable can RESUME (op 6) instead of sending a fresh
+        IDENTIFY. Discord's anti-abuse invalidates tokens that fully
+        re-identify in quick succession — resuming avoids that."""
         tid = str(tid or "")
-        session = sessions.pop(tid, None)
+        session = sessions.get(tid)
         if session is None:
             return
         if offline:
@@ -2053,7 +2113,7 @@ def token_utils_script():
                 await asyncio.sleep(0.2)
             except Exception:
                 pass
-        await session.close()
+        await session.park()
 
     def init_sessions():
         """Open a session for every enabled, valid token. The slot lock staggers
@@ -2196,7 +2256,15 @@ def token_utils_script():
 
     async def _do_delete(popup_id, account_id):
         tid = str(account_id or "")
-        await stop_session(tid, offline=True)
+        # Deleting must fully close and drop the session, not just park it.
+        session = sessions.pop(tid, None)
+        if session is not None:
+            try:
+                await session.send_presence("invisible")
+                await asyncio.sleep(0.2)
+            except Exception:
+                pass
+            await session.close()
         removed = 0
         with file_lock:
             data = load_tokens()
@@ -2268,11 +2336,17 @@ def token_utils_script():
             enabled = not bool(record.get("enabled", True))
             update_saved_token(tid, enabled=enabled)
             if enabled:
-                fresh = find_token(load_tokens(), tid)
-                if fresh and fresh.get("valid", True):
-                    start_session(fresh)
+                session = sessions.get(tid)
+                if session is not None and session.session_id:
+                    # Parked earlier: RESUME instead of a fresh IDENTIFY so
+                    # Discord's anti-abuse does not invalidate the token.
+                    session.wake()
                 else:
-                    tab.toast("Can't enable", "This token is invalid. Delete it and add a fresh one.", "ERROR")
+                    fresh = find_token(load_tokens(), tid)
+                    if fresh and fresh.get("valid", True):
+                        start_session(fresh)
+                    else:
+                        tab.toast("Can't enable", "This token is invalid. Delete it and add a fresh one.", "ERROR")
             else:
                 await stop_session(tid, offline=True)
             _ui_refresh()
