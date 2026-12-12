@@ -1,6 +1,17 @@
-# Token Utils V0.0.5 - multi-account session/presence manager for Nighty
+# Token Utils V0.0.6 - multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
 
+# --- V0.0.6 ---
+# - Fix: tokens dying on add. The V0.0.4 theory (REST verify + IDENTIFY
+#   back-to-back trips anti-abuse) was wrong: VC Manager does exactly that and
+#   its tokens survive. The real differences were in HOW the gateway connects.
+#   Restored the REST pre-verify (GET /users/@me with build_discord_rest_headers,
+#   its own 12s ClientSession) like VC Manager, so the row shows the real
+#   username immediately on add and bot/primary tokens are rejected up front.
+#   Gateway IDENTIFYs are now staggered 5.25s apart (was 0.5s) and the stagger
+#   lock is released right after the wait instead of being held across the whole
+#   websocket handshake. Handshake params aligned field-for-field with VC Manager.
+#
 # --- V0.0.5 ---
 # - Fix: valid tokens were rejected as "not a Discord token". The syntax gate
 #   is now lenient: any token of 30+ chars with three non-empty dot-separated
@@ -97,7 +108,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.5"
+    SCRIPT_VERSION = "0.0.6"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -249,6 +260,44 @@ def token_utils_script():
             headers["Content-Type"] = "application/json"
         return headers
 
+    async def verify_token(token_value):
+        """Verify a token via REST GET /users/@me before saving or opening the
+        gateway, exactly like VC Manager (verify_discord_token). Returns
+        (ok, payload, error_message). Uses its own short-lived ClientSession with
+        a 12s total timeout and closes it; never the gateway http_session."""
+        headers = build_discord_rest_headers(token_value)
+        timeout = aiohttp.ClientTimeout(total=12)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(
+                    "https://discord.com/api/v10/users/@me",
+                    headers=headers,
+                    allow_redirects=False,
+                ) as response:
+                    try:
+                        payload = await response.json(content_type=None)
+                    except Exception:
+                        payload = None
+                    if response.status == 200 and isinstance(payload, dict) and payload.get("id"):
+                        if payload.get("bot"):
+                            return False, None, "Bot tokens are not supported. Paste a Discord user account token."
+                        return True, payload, ""
+                    if response.status == 401:
+                        return False, None, (
+                            "Discord rejected this token. Check that you copied the full user "
+                            "token with no extra characters."
+                        )
+                    if response.status == 403:
+                        return False, None, "Discord refused to verify this account (HTTP 403)."
+                    if response.status == 429:
+                        return False, None, "Discord rate-limited token verification. Wait a minute and try again."
+                    return False, None, f"Discord could not verify this account (HTTP {response.status})."
+        except asyncio.TimeoutError:
+            return False, None, "Discord did not answer the token check. Check your connection and try again."
+        except Exception as error:
+            print(f"{LOG_PREFIX} Token verification failed: {error}", type_="ERROR")
+            return False, None, "Could not reach Discord to verify this token. Check your connection, VPN, or firewall."
+
     def avatar_url_for(user_id, avatar_hash):
         """CDN avatar URL (gif for animated), or the embed fallback by index."""
         user_id = str(user_id or "")
@@ -367,11 +416,13 @@ def token_utils_script():
             return save_tokens(data)
 
     # ==================== TOKEN SYNTAX CHECK ====================
-    # No REST verification. Calling GET /users/@me and then IDENTIFYing on the
-    # gateway a second later is two authentications back to back, which
-    # Discord's anti-abuse punishes by invalidating the token. The gateway
-    # IDENTIFY is the verification: a bad token closes with 4004 (or a 401
-    # handshake / repeated login timeouts) and is marked invalid.
+    # token_shaped is only a cheap structural pre-filter in front of the REST
+    # verify (verify_token -> GET /users/@me). V0.0.4's theory that a REST
+    # verify followed by a gateway IDENTIFY trips Discord's anti-abuse was wrong:
+    # VC Manager does exactly that and its tokens survive. The add flow now
+    # verifies over REST, then the gateway IDENTIFY (staggered 5.25s apart) keeps
+    # the account online. A bad token still closes with 4004 (or a 401 handshake /
+    # repeated login timeouts) and is marked invalid, with no reconnect loop.
     def token_shaped(token):
         """Structural gate only: 30+ chars and three non-empty dot-separated
         parts. Everything else is left to the gateway IDENTIFY."""
@@ -405,21 +456,28 @@ def token_utils_script():
                     continue
         return ""
 
-    def build_record(token):
-        """Build a fresh token record from the token alone. Username, display
-        name and avatar are placeholders until READY fills them in."""
-        user_id = token_user_id(token)
+    def build_record(token, payload=None):
+        """Build a fresh token record. When a /users/@me payload is given (from
+        verify_token) its id, username, global name and avatar are used so the
+        row shows the real account immediately; otherwise placeholders stand in
+        until READY fills them."""
+        payload = payload if isinstance(payload, dict) else {}
+        user_id = str(payload.get("id") or "") or token_user_id(token)
+        username = str(payload.get("username") or "").strip()
+        global_name = str(payload.get("global_name") or "").strip()
+        display_name = global_name or username or "Account"
+        avatar_hash = str(payload.get("avatar") or "")
         return {
             "id": uuid.uuid4().hex,
             "token": str(token),
-            "name": "Account",
+            "name": display_name,
             "valid": True,
             "enabled": True,
             "status": "online",
             "user_id": user_id,
-            "username": "Account",
-            "display_name": "Account",
-            "avatar_url": avatar_url_for(user_id, None),
+            "username": username or "Account",
+            "display_name": display_name,
+            "avatar_url": avatar_url_for(user_id, avatar_hash),
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -1533,15 +1591,16 @@ def token_utils_script():
     gateway_slot = {"lock": None, "last": 0.0}
 
     async def wait_for_gateway_start_slot():
-        """Space IDENTIFY handshakes ~0.5s apart so accounts do not log in at once."""
+        """Space IDENTIFY sessions 5.25s apart without holding the lock across the
+        network handshake, exactly like VC Manager (wait_for_gateway_start_slot).
+        The lock is held only for the stagger sleep, then released."""
         if gateway_slot["lock"] is None:
             gateway_slot["lock"] = asyncio.Lock()
-        await gateway_slot["lock"].acquire()
-        delay = 0.5 - (time.monotonic() - gateway_slot["last"])
-        if delay > 0:
-            await asyncio.sleep(delay)
-        gateway_slot["last"] = time.monotonic()
-        return gateway_slot["lock"]
+        async with gateway_slot["lock"]:
+            delay = 5.25 - (time.monotonic() - gateway_slot["last"])
+            if delay > 0:
+                await asyncio.sleep(delay)
+            gateway_slot["last"] = time.monotonic()
 
     class AccountSession:
         """One Discord gateway session that keeps an account online with a chosen
@@ -1860,14 +1919,15 @@ def token_utils_script():
                 return self._gateway_transport_alive()
 
             self._starting = True
-            start_lock = None
             try:
                 self._closing = False
                 self._set_conn("Connecting")
                 if self.http_session is None or self.http_session.closed:
                     self.http_session = self._new_http_session()
                 self._resume_on_hello = bool(self.session_id and self.sequence is not None)
-                start_lock = await wait_for_gateway_start_slot()
+                # Hold the stagger lock only for the 5.25s wait, not across the
+                # websocket handshake, exactly like VC Manager.
+                await wait_for_gateway_start_slot()
 
                 resume_base = self._normalise_gateway_base(self.resume_gateway_url)
                 gateway_bases = [resume_base]
@@ -1937,8 +1997,6 @@ def token_utils_script():
                     self._schedule_reconnect(15)
                 return False
             finally:
-                if start_lock and start_lock.locked():
-                    start_lock.release()
                 self._starting = False
 
         async def _heartbeat(self, gateway_ws, gateway_generation, interval):
@@ -2006,13 +2064,11 @@ def token_utils_script():
                             self._reconnect_attempts = 0
                             self._login_timeouts = 0
                             self._mark_ready()
-                            await self.send_presence()
                         elif t == "RESUMED":
                             self._cancel_login_timeout()
                             self._reconnect_attempts = 0
                             self._login_timeouts = 0
                             self._set_conn("Ready")
-                            await self.send_presence()
                         elif op == 7:
                             self._set_conn("Reconnecting")
                             await gateway_ws.close()
@@ -2196,7 +2252,7 @@ def token_utils_script():
 
     def init_sessions():
         """Open a session for every enabled, valid token. The slot lock staggers
-        the IDENTIFY handshakes ~0.5s apart."""
+        the IDENTIFY handshakes 5.25s apart."""
         data = load_tokens()
         for record in data.get("tokens", []):
             if record.get("enabled", True) and record.get("valid", True):
@@ -2240,17 +2296,24 @@ def token_utils_script():
     # ==================== ADD / DELETE CALLBACKS ====================
     async def _do_add_single(popup_id, token):
         token = str(token or "").strip().strip('"').strip("'")
-        if len(token) < 30:
+        if len(token) < 30 or not token_shaped(token):
             _popup_error(popup_id, "That does not look like a Discord token.")
             tab.toast("Invalid token", "Paste a full Discord token.", "ERROR")
             return
-        # Structural check only: no REST call before IDENTIFY (see token_user_id).
-        if not token_shaped(token):
-            _popup_error(popup_id, "That does not look like a Discord token.")
-            tab.toast("Invalid token", "That is not a valid Discord token format.", "ERROR")
+        # REST pre-verify, exactly like VC Manager: GET /users/@me before saving
+        # or opening the gateway. The real username/avatar come from the payload.
+        _popup_progress(popup_id, "Verifying with Discord...")
+        ok, payload, verr = await verify_token(token)
+        if not ok:
+            _popup_error(popup_id, verr)
+            tab.toast("Token rejected", verr, "ERROR")
             return
-        # "" when the first segment does not decode; the token is still added.
-        user_id = token_user_id(token)
+        user_id = str(payload.get("id") or "") or token_user_id(token)
+        primary_id = str(getattr(getattr(bot, "user", None), "id", "") or "")
+        if user_id and primary_id and user_id == primary_id:
+            _popup_error(popup_id, "That token belongs to your active Nighty primary account.")
+            tab.toast("Not added", "That is your primary account.", "ERROR")
+            return
         outcome = "added"
         record = None
         with file_lock:
@@ -2261,7 +2324,7 @@ def token_utils_script():
             elif user_id and any(str(item.get("user_id") or "") == user_id for item in tokens):
                 outcome = "duplicate"
             else:
-                record = build_record(token)
+                record = build_record(token, payload)
                 tokens.append(record)
                 if not save_tokens(data):
                     outcome = "save_failed"
@@ -2273,10 +2336,10 @@ def token_utils_script():
             _popup_error(popup_id, "Could not save the token file. Try again.")
             tab.toast("Not saved", "Could not save the token file. Try again.", "ERROR")
             return
-        # The gateway IDENTIFY verifies the token; READY fills in the profile.
+        # Verified over REST; the gateway IDENTIFY (staggered 5.25s) brings it online.
         start_session(record)
         _close_popup(popup_id)
-        tab.toast("Account queued", "Going online. The row updates once Discord signs it in.", "SUCCESS")
+        tab.toast("Account added", "Verified and going online. The row updates once Discord signs it in.", "SUCCESS")
         _ui_refresh()
 
     async def _do_add_multi(popup_id, text):
@@ -2299,18 +2362,30 @@ def token_utils_script():
         skipped = 0
         new_records = []
         new_users = set()
+        primary_id = str(getattr(getattr(bot, "user", None), "id", "") or "")
+        verified_count = 0
         for index, token in enumerate(unique):
             _popup_progress(popup_id, f"Checking {index + 1}/{total}...")
-            # Structural check only: no REST call before IDENTIFY.
             if not token_shaped(token) or token in existing_tokens:
                 skipped += 1
                 continue
-            # "" when the first segment does not decode; only dedupe real ids.
-            user_id = token_user_id(token)
+            # Pace the REST verifies 0.35s apart, exactly like VC Manager's bulk
+            # import. The 5.25s gateway stagger handles IDENTIFY pacing later.
+            if verified_count > 0:
+                await asyncio.sleep(0.35)
+            verified_count += 1
+            ok, payload, _ = await verify_token(token)
+            if not ok or not isinstance(payload, dict):
+                skipped += 1
+                continue
+            user_id = str(payload.get("id") or "") or token_user_id(token)
+            if user_id and primary_id and user_id == primary_id:
+                skipped += 1
+                continue
             if user_id and (user_id in existing_users or user_id in new_users):
                 skipped += 1
                 continue
-            new_records.append(build_record(token))
+            new_records.append(build_record(token, payload))
             if user_id:
                 new_users.add(user_id)
             existing_tokens.add(token)
