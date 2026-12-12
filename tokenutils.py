@@ -1,5 +1,14 @@
-# Token Utils V0.0.7 - multi-account session/presence manager for Nighty
+# Token Utils V0.0.8 - multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
+
+# --- V0.0.8 ---
+# - Custom status: the per-row "Set Status" button opens a popup with Emoji,
+#   Custom Emoji (optional, overrides Emoji; accepts <:name:id>, <a:name:id>,
+#   name:id or an emoji CDN link) and Status text. Save pushes it live through
+#   gateway presence (op 3, activity type 4); Clear removes it.
+# - The custom status is saved per account and rides in every IDENTIFY/RESUME
+#   presence, so reconnects and online/idle/dnd changes keep it.
+# - Rows show the account's custom status under the username.
 
 # --- V0.0.7 ---
 # - Status button now gives feedback: live op3 when online (toast "Status set"),
@@ -114,7 +123,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.7"
+    SCRIPT_VERSION = "0.0.8"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -232,6 +241,69 @@ def token_utils_script():
     STATUS_ORDER = ["online", "idle", "dnd"]
     STATUS_LABELS = {"online": "Online", "idle": "Idle", "dnd": "DND"}
     STATUS_COLORS = {"online": "#23a55a", "idle": "#f0b232", "dnd": "#f23f43"}
+
+    # ==================== CUSTOM STATUS ====================
+    # Discord custom status = presence activity type 4. The text rides in
+    # "state"; a custom emoji needs its id or Discord will not render it.
+    CUSTOM_STATUS_MAX = 128
+    CUSTOM_EMOJI_TAG = re.compile(r"<(a?):([A-Za-z0-9_~]+):(\d+)>")
+    CUSTOM_EMOJI_PAIR = re.compile(r":?([A-Za-z0-9_~]+):(\d{15,25}):?")
+    CUSTOM_EMOJI_URL = re.compile(r"cdn\.discordapp\.com/emojis/(\d{15,25})\.(png|gif|webp|jpg|jpeg)(\?[^\s]*)?", re.IGNORECASE)
+
+    def parse_status_emoji(value):
+        """One emoji input -> Discord activity emoji dict, or None when empty.
+        <a:name:id> / <name:id>, name:id and emoji CDN links become custom
+        emojis; anything else is sent as a unicode emoji name."""
+        raw = str(value or "").strip()
+        if not raw:
+            return None
+        match = CUSTOM_EMOJI_TAG.search(raw)
+        if match:
+            return {"name": match.group(2), "id": match.group(3), "animated": bool(match.group(1))}
+        match = CUSTOM_EMOJI_PAIR.fullmatch(raw)
+        if match:
+            return {"name": match.group(1), "id": match.group(2), "animated": False}
+        match = CUSTOM_EMOJI_URL.search(raw)
+        if match:
+            animated = match.group(2).lower() == "gif" or "animated=true" in str(match.group(3) or "").lower()
+            return {"name": "emoji", "id": match.group(1), "animated": animated}
+        return {"name": raw[:64]}
+
+    def clean_status_emoji(emoji):
+        """Stored emoji dict -> sanitised activity emoji, or None."""
+        if not isinstance(emoji, dict):
+            return None
+        name = str(emoji.get("name") or "").strip()
+        emoji_id = str(emoji.get("id") or "").strip()
+        if not name and not emoji_id:
+            return None
+        cleaned = {"name": name or "emoji"}
+        if emoji_id.isdigit():
+            cleaned["id"] = emoji_id
+            cleaned["animated"] = bool(emoji.get("animated"))
+        return cleaned
+
+    def custom_status_activities(text, emoji):
+        """Presence activities list for a stored custom status ([] when unset)."""
+        text = str(text or "").strip()[:CUSTOM_STATUS_MAX]
+        emoji = clean_status_emoji(emoji)
+        if not text and emoji is None:
+            return []
+        activity = {"type": 4, "name": "Custom Status"}
+        if text:
+            activity["state"] = text
+        if emoji is not None:
+            activity["emoji"] = emoji
+        return [activity]
+
+    def custom_status_label(text, emoji):
+        """Short row label such as "🎮 Playing Nighty" or ":blob: brb"."""
+        text = str(text or "").strip()
+        emoji = clean_status_emoji(emoji)
+        icon = ""
+        if emoji is not None:
+            icon = f":{emoji['name']}:" if emoji.get("id") else emoji["name"]
+        return " ".join(part for part in (icon, text) if part)
 
     def build_identify_properties():
         """Properties sent in IDENTIFY (op 2): the standard desktop client."""
@@ -955,6 +1027,8 @@ def token_utils_script():
     .ntu-acc-idtx{display:flex;flex-direction:column;min-width:0}
     .ntu-acc-name{font-size:14px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .ntu-acc-user{font-size:11px;opacity:.6;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .ntu-acc-cs{font-size:11px;color:#94a3b8;opacity:.85;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:1px}
+    .ntu-modal-label{display:block;font-size:11px;font-weight:700;color:#94a3b8;text-transform:uppercase;letter-spacing:.04em;margin:12px 0 6px}
     .ntu-tag{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap}
     .ntu-tag .ntu-dot{width:7px;height:7px}
     .ntu-plat{font-size:12px;font-weight:600;opacity:.85}
@@ -1124,6 +1198,13 @@ def token_utils_script():
           us.className = 'ntu-acc-user';
           us.textContent = item.username ? ('@'+item.username) : (item.valid===false ? 'invalid token' : '');
           idtx.appendChild(nm); idtx.appendChild(us);
+          if(item.custom_status){
+            var cs = document.createElement('span');
+            cs.className = 'ntu-acc-cs';
+            cs.textContent = item.custom_status;
+            cs.title = item.custom_status;
+            idtx.appendChild(cs);
+          }
           ident.appendChild(av); ident.appendChild(idtx);
 
           // status tag
@@ -1152,7 +1233,7 @@ def token_utils_script():
           });
           var setBtn = document.createElement('button');
           setBtn.type = 'button'; setBtn.className = 'ntu-btn'; setBtn.textContent = 'Set Status';
-          setBtn.addEventListener('click', function(e){ e.stopPropagation(); A.rowAction(pagerId, item.id, 'set-status', statusSel.value); });
+          setBtn.addEventListener('click', function(e){ e.stopPropagation(); A.rowAction(pagerId, item.id, 'custom-status', ''); });
           var toggleBtn = document.createElement('button');
           toggleBtn.type = 'button';
           toggleBtn.className = 'ntu-btn ' + (item.enabled ? 'ntu-btn-on' : 'ntu-btn-off');
@@ -1583,6 +1664,84 @@ def token_utils_script():
         def remove_js(self):
             return "element.style.opacity = '0';"
 
+    @cui_new(type="callable", name="SetStatusModal")
+    class SetStatusModal:
+        # User text (name, emoji, status) arrives base64-encoded in "prefill":
+        # the CUI template substitution uses String.replace, which would mangle
+        # "$&"-style sequences, and textContent/value avoid any HTML injection.
+        _init_params = ["self", "popup_id", "account_id", "prefill"]
+
+        def __init__(self, popup_id=None, account_id=None, prefill=None):
+            self.html = """
+                <div style="position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;padding:14px;background:rgba(0,0,0,.72);backdrop-filter:blur(5px);">
+                    <div class="ntu-modal">
+                        <h3>Set Status</h3>
+                        <div class="ntu-modal-note" data-ntu-who style="margin:3px 0 4px;"></div>
+                        <label class="ntu-modal-label">Emoji</label>
+                        <input data-ntu-emoji type="text" autocomplete="off" spellcheck="false" maxlength="64" placeholder="🎮" />
+                        <label class="ntu-modal-label">Custom Emoji (optional)</label>
+                        <input data-ntu-cemoji type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="200" placeholder="&lt;:blob:1234567890&gt; (optional, overrides emoji)" />
+                        <label class="ntu-modal-label">Status text</label>
+                        <input data-ntu-text type="text" autocomplete="off" maxlength="128" placeholder="Playing Nighty..." />
+                        <div class="ntu-modal-err" data-ntu-err></div>
+                        <div class="ntu-modal-row">
+                            <button type="button" class="ntu-mbtn" data-ntu-close>Cancel</button>
+                            <button type="button" class="ntu-mbtn ntu-mbtn-danger" data-ntu-clear>Clear</button>
+                            <button type="button" class="ntu-mbtn ntu-mbtn-primary" data-ntu-add>Save</button>
+                        </div>
+                    </div>
+                </div>
+            """
+
+        def create_js(self):
+            return _POPUP_CB_JS + """
+                element.setAttribute('data-ntu-popup', '${data.popup_id}');
+                var emojiIn = element.querySelector('[data-ntu-emoji]');
+                var customIn = element.querySelector('[data-ntu-cemoji]');
+                var textIn = element.querySelector('[data-ntu-text]');
+                var whoEl = element.querySelector('[data-ntu-who]');
+                var saveBtn = element.querySelector('[data-ntu-add]');
+                var clearBtn = element.querySelector('[data-ntu-clear]');
+                var errEl = element.querySelector('[data-ntu-err]');
+                try {
+                    var bin = atob('${data.prefill}');
+                    var bytes = new Uint8Array(bin.length);
+                    for(var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                    var pre = JSON.parse(new TextDecoder().decode(bytes)) || {};
+                    whoEl.textContent = pre.who || '';
+                    emojiIn.value = pre.emoji || '';
+                    customIn.value = pre.custom_emoji || '';
+                    textIn.value = pre.text || '';
+                } catch(e){}
+                var closed = false;
+                var onKey = function(e){ if(e.key === 'Escape') doClose(); };
+                function doClose(){ if(closed) return; closed = true; document.removeEventListener('keydown', onKey); if(element.remove) element.remove(); }
+                element.querySelectorAll('[data-ntu-close]').forEach(function(b){ b.addEventListener('click', doClose); });
+                document.addEventListener('keydown', onKey);
+                function submit(){
+                    var emoji = (emojiIn.value || '').trim();
+                    var custom = (customIn.value || '').trim();
+                    var text = (textIn.value || '').trim();
+                    if(!emoji && !custom && !text){ errEl.textContent = 'Add an emoji or some text.'; errEl.style.display = 'block'; return; }
+                    errEl.style.display = 'none';
+                    saveBtn.disabled = true; clearBtn.disabled = true; saveBtn.textContent = 'Saving...';
+                    cb('token_utils_set_status', '${data.popup_id}', '${data.account_id}', emoji, custom, text);
+                }
+                saveBtn.addEventListener('click', submit);
+                clearBtn.addEventListener('click', function(){
+                    errEl.style.display = 'none';
+                    saveBtn.disabled = true; clearBtn.disabled = true; clearBtn.textContent = 'Clearing...';
+                    cb('token_utils_set_status', '${data.popup_id}', '${data.account_id}', '', '', '');
+                });
+                [emojiIn, customIn, textIn].forEach(function(inp){
+                    inp.addEventListener('keydown', function(e){ if(e.key === 'Enter'){ e.preventDefault(); submit(); } });
+                });
+                setTimeout(function(){ try { textIn.focus(); } catch(e){} }, 60);
+            """
+
+        def remove_js(self):
+            return "element.style.opacity = '0';"
+
     # ==================== ACCOUNT GATEWAY SESSION ====================
     def _ui_refresh():
         """Repaint the hero/section counters and the accounts table."""
@@ -1625,6 +1784,8 @@ def token_utils_script():
             self.username = str(record.get("username") or "")
             self.display_name = str(record.get("display_name") or record.get("name") or "")
             self.avatar_url = str(record.get("avatar_url") or "")
+            self.custom_status_text = str(record.get("custom_status_text") or "")
+            self.custom_status_emoji = clean_status_emoji(record.get("custom_status_emoji"))
 
             self.ws = None
             self.http_session = None
@@ -1736,7 +1897,9 @@ def token_utils_script():
             return {
                 "status": status_value,
                 "since": int(time.time() * 1000) if status_value == "idle" else 0,
-                "activities": [],
+                # The stored custom status rides in every presence (IDENTIFY,
+                # status changes, reconnects) so it is never dropped.
+                "activities": custom_status_activities(self.custom_status_text, self.custom_status_emoji),
                 "afk": status_value == "idle",
             }
 
@@ -1749,6 +1912,16 @@ def token_utils_script():
                     return True
                 except Exception as error:
                     print(f"{LOG_PREFIX} Could not update presence for {self.name}: {error}", type_="ERROR")
+            return False
+
+        async def send_custom_status(self, text, emoji):
+            """Store the custom status and push the full presence (op 3) when
+            the session is live. Offline sessions apply it on the next
+            IDENTIFY/RESUME presence."""
+            self.custom_status_text = str(text or "").strip()[:CUSTOM_STATUS_MAX]
+            self.custom_status_emoji = clean_status_emoji(emoji)
+            if self.ws is not None and not self.ws.closed and self.online:
+                return await self.send_presence()
             return False
 
         def _mark_invalid(self):
@@ -2077,6 +2250,9 @@ def token_utils_script():
                             self._reconnect_attempts = 0
                             self._login_timeouts = 0
                             self._set_conn("Ready")
+                            # RESUME (op 6) carries no presence: re-send it so a
+                            # status/custom status changed while parked applies.
+                            safe_create_task(self.send_presence())
                         elif op == 7:
                             self._set_conn("Reconnecting")
                             await gateway_ws.close()
@@ -2296,6 +2472,7 @@ def token_utils_script():
                 "(function(){var root=document.querySelector('" + _popup_selector(popup_id) + "'); if(!root) return;"
                 "var e=root.querySelector('[data-ntu-err]'); if(e){ e.textContent=" + json.dumps(str(text)) + "; e.style.display='block'; }"
                 "var b=root.querySelector('[data-ntu-add]'); if(b){ b.disabled=false; b.textContent=" + json.dumps(str(add_label)) + "; }"
+                "var c=root.querySelector('[data-ntu-clear]'); if(c){ c.disabled=false; c.textContent='Clear'; }"
                 "})();"
             )
         except Exception:
@@ -2474,6 +2651,45 @@ def token_utils_script():
     def token_utils_delete_account(popup_id, account_id):
         safe_create_task(_do_delete(popup_id, account_id))
 
+    # ==================== CUSTOM STATUS CALLBACK ====================
+    async def _do_set_custom_status(popup_id, account_id, emoji, custom_emoji, text):
+        tid = str(account_id or "")
+        record = find_token(load_tokens(), tid)
+        if record is None:
+            _close_popup(popup_id)
+            tab.toast("Not saved", "That account was not found.", "ERROR")
+            return
+        text = str(text or "").strip()
+        if len(text) > CUSTOM_STATUS_MAX:
+            _popup_error(popup_id, f"Status text is limited to {CUSTOM_STATUS_MAX} characters.", add_label="Save")
+            return
+        # The custom emoji field overrides the plain emoji field when filled.
+        emoji_payload = parse_status_emoji(custom_emoji) or parse_status_emoji(emoji)
+        clearing = not text and emoji_payload is None
+        if not update_saved_token(tid, custom_status_text=text, custom_status_emoji=emoji_payload or ""):
+            _popup_error(popup_id, "Could not save the token file. Try again.", add_label="Save")
+            tab.toast("Not saved", "Could not save the token file. Try again.", "ERROR")
+            return
+        session = sessions.get(tid)
+        applied = False
+        if session is not None:
+            try:
+                applied = await session.send_custom_status(text, emoji_payload)
+            except Exception as error:
+                print(f"{LOG_PREFIX} Could not push custom status for {session.name}: {error}", type_="ERROR")
+        _close_popup(popup_id)
+        _ui_refresh()
+        if clearing:
+            detail = "Removed from this account." if applied or session is None else "Removed. Discord updates when the account is online."
+            tab.toast("Custom status cleared", detail, "SUCCESS" if applied else "INFO")
+        elif applied:
+            tab.toast("Custom status set", f"{custom_status_label(text, emoji_payload)} is now live.", "SUCCESS")
+        else:
+            tab.toast("Custom status saved", "Saved. It goes live when the account is online.", "INFO")
+
+    def token_utils_set_status(popup_id, account_id, emoji, custom_emoji, text):
+        safe_create_task(_do_set_custom_status(popup_id, account_id, emoji, custom_emoji, text))
+
     # ==================== MODAL OPENERS ====================
     def _format_created(iso_value):
         try:
@@ -2501,6 +2717,32 @@ def token_utils_script():
 
             avatar_url=html_escape(str(record.get("avatar_url") or avatar_url_for(record.get("user_id"), None))),
             created=html_escape(_format_created(record.get("created_at"))),
+        )
+
+    def open_set_status_modal(record):
+        emoji = clean_status_emoji(record.get("custom_status_emoji"))
+        plain_emoji = ""
+        custom_emoji = ""
+        if emoji is not None:
+            if emoji.get("id"):
+                prefix = "a" if emoji.get("animated") else ""
+                custom_emoji = f"<{prefix}:{emoji['name']}:{emoji['id']}>"
+            else:
+                plain_emoji = emoji["name"]
+        username = str(record.get("username") or "")
+        who = str(record.get("display_name") or record.get("name") or username or "Account")
+        if username:
+            who = f"{who} · @{username}"
+        prefill = {
+            "who": who,
+            "emoji": plain_emoji,
+            "custom_emoji": custom_emoji,
+            "text": str(record.get("custom_status_text") or ""),
+        }
+        tab.setstatusmodal(
+            popup_id="ntu-pop-" + uuid.uuid4().hex,
+            account_id=str(record.get("id") or ""),
+            prefill=base64.b64encode(json.dumps(prefill, ensure_ascii=False).encode("utf-8")).decode("ascii"),
         )
 
     # ==================== ROW ACTION DISPATCH ====================
@@ -2551,6 +2793,10 @@ def token_utils_script():
             fresh = find_token(load_tokens(), tid)
             if fresh:
                 open_account_info_modal(fresh)
+        elif action == "custom-status":
+            fresh = find_token(load_tokens(), tid)
+            if fresh:
+                open_set_status_modal(fresh)
 
     def handle_row_action(value):
         try:
@@ -2617,6 +2863,7 @@ def token_utils_script():
                 "display_name": str(item.get("display_name") or item.get("name") or item.get("username") or "Account"),
                 "username": str(item.get("username") or ""),
                 "status": str(item.get("status") or "online"),
+                "custom_status": custom_status_label(item.get("custom_status_text"), item.get("custom_status_emoji")),
                 "enabled": enabled,
                 "valid": valid,
                 "online": online,
@@ -2866,6 +3113,7 @@ def token_utils_script():
             token_utils_add_token,
             token_utils_add_multi,
             token_utils_delete_account,
+            token_utils_set_status,
             token_utils_notice_rendered,
         ):
             try:
