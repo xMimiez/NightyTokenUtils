@@ -1,5 +1,24 @@
-# Token Utils V0.0.9 - multi-account session/presence manager for Nighty
+# Token Utils V0.0.10 - multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
+
+# --- V0.0.10 ---
+# - Per-account platform changer, ported from VC Manager: each account can
+#   identify as Desktop, Web or Mobile using VC Manager's exact real-client
+#   profiles only (discord/1.0.9175 Electron desktop, Chrome 131 web,
+#   Discord-Android/262205 mobile with a persistent per-account device_vendor_id).
+#   No fake/made-up platforms (the Xbox/PS/VR/Android/iOS spoofing removed in
+#   V0.0.2 is NOT back): these are the three genuine Discord clients, so tokens
+#   survive. Changing a row's platform reconnects it fresh (a session cannot be
+#   resumed across platforms - Discord invalidates it - so the session is cleared).
+# - Per-account TLS fingerprint profiles: each account can present a distinct
+#   JA3/JA4 fingerprint via a custom ssl.SSLContext (cipher-order variations:
+#   Python default, Chrome-like, Safari-like, Firefox-like, Edge-like,
+#   Android-like). The same profile is applied to the gateway websocket AND the
+#   REST verify so both match per account. ALPN is pinned to http/1.1 only.
+#   Changing a row's TLS profile reconnects it so the new fingerprint takes hold.
+# - Rows now carry: Status select, Set Status, Platform select, TLS select,
+#   Enable/Disable, details menu. Both new fields persist and default to
+#   desktop/default for old records. Shown read-only in the account info modal.
 
 # --- V0.0.9 ---
 # - Fix: on fresh installs the tab showed raw NTU::{...} placeholder text
@@ -124,6 +143,7 @@ def token_utils_script():
     import os
     import random
     import re
+    import ssl
     import threading
     import time
     import uuid
@@ -133,7 +153,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.9"
+    SCRIPT_VERSION = "0.0.10"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -239,14 +259,167 @@ def token_utils_script():
         except Exception as error:
             print(f"{LOG_PREFIX} Could not close a stale session: {error}", type_="ERROR")
 
-    # ==================== CLIENT PROFILE ====================
-    # Platform spoofing was removed: Discord now detects spoofed platforms and
-    # invalidates tokens that re-identify with them. Every session identifies
-    # as the standard desktop client, exactly like VC Manager does.
-    DESKTOP_USER_AGENT = (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) discord/1.0.9175 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36"
-    )
+    # ==================== CLIENT PROFILES ====================
+    # Ported verbatim from VC Manager (aboveproof/Nighty-VC-Manager). Only REAL
+    # Discord client platforms are offered: desktop (Electron), web (Chrome) and
+    # mobile (Discord Android). The V0.0.2 removal was about FAKE platforms
+    # (Xbox/PS/VR/made-up Android/iOS props) that Discord detects and punishes.
+    # These three are genuine clients with exact real properties, so - like VC
+    # Manager's - the tokens survive.
+    CLIENT_PROFILES = {
+        "desktop": {
+            "user_agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) discord/1.0.9175 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36"
+            ),
+            "properties": {
+                "os": "Windows",
+                "browser": "Discord Client",
+                "release_channel": "stable",
+                "client_version": "1.0.9175",
+                "os_version": "10.0.22631",
+                "os_arch": "x64",
+                "app_arch": "x64",
+                "system_locale": "en-US",
+                "browser_user_agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) discord/1.0.9175 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36"
+                ),
+                "browser_version": "32.2.7",
+                "client_build_number": 356945,
+                "native_build_number": 56903,
+                "client_event_source": None,
+            },
+        },
+        "web": {
+            "user_agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "properties": {
+                "os": "Windows",
+                "browser": "Chrome",
+                "device": "",
+                "system_locale": "en-US",
+                "browser_user_agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+                "browser_version": "131.0.0.0",
+                "os_version": "10",
+                "referrer": "",
+                "referring_domain": "",
+                "referrer_current": "",
+                "referring_domain_current": "",
+                "release_channel": "stable",
+                "client_build_number": 356945,
+                "client_event_source": None,
+            },
+        },
+        "mobile": {
+            "user_agent": "Discord-Android/262205;RNA",
+            "properties": {
+                "os": "Android",
+                "browser": "Discord Android",
+                "device": "Pixel 8 Pro",
+                "system_locale": "en-US",
+                "client_version": "262.5 - rn",
+                "release_channel": "googleRelease",
+                "device_vendor_id": str(uuid.uuid4()),
+                "os_version": "14",
+                "os_sdk_version": "34",
+                "client_build_number": 262205,
+                "client_event_source": None,
+            },
+        },
+    }
+
+    VALID_PLATFORMS = ("desktop", "web", "mobile")
+    PLATFORM_LABELS = {"desktop": "Desktop", "web": "Web", "mobile": "Mobile"}
+
+    def normalize_platform(value):
+        key = str(value or "desktop").strip().lower()
+        return key if key in VALID_PLATFORMS else "desktop"
+
+    def get_client_profile(platform="desktop"):
+        return CLIENT_PROFILES.get(normalize_platform(platform), CLIENT_PROFILES["desktop"])
+
+    # Legacy alias: a handful of call sites still reference the desktop UA directly.
+    DESKTOP_USER_AGENT = CLIENT_PROFILES["desktop"]["user_agent"]
+
+    # ==================== TLS FINGERPRINT PROFILES ====================
+    # Per-account TLS fingerprint. aiohttp accepts a custom ssl.SSLContext per
+    # ws_connect() and per REST request; distinct cipher orderings yield distinct
+    # JA3/JA4 fingerprints (verified on tls.peet.ws). ALPN MUST be http/1.1 only -
+    # offering h2 makes Discord answer with HTTP/2 frames that break aiohttp's
+    # websocket/REST handling (observed 400s). "default" uses Python's own context
+    # (ssl=None -> aiohttp default), which is a distinct fingerprint in itself.
+    TLS_PROFILES = {
+        "default": {"label": "Python default", "ciphers": None, "alpn": ["http/1.1"]},
+        "chrome": {
+            "label": "Chrome (Windows)",
+            "ciphers": "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256",
+            "alpn": ["http/1.1"],
+        },
+        "safari": {
+            "label": "Safari (macOS)",
+            "ciphers": "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256",
+            "alpn": ["http/1.1"],
+        },
+        "firefox": {
+            "label": "Firefox",
+            "ciphers": "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384",
+            "alpn": ["http/1.1"],
+        },
+        "edge": {
+            # Edge-like: RSA before ECDSA (swapped from Chrome's order).
+            "label": "Edge (Windows)",
+            "ciphers": "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256",
+            "alpn": ["http/1.1"],
+        },
+        "android": {
+            # Android-like: TLS 1.3 suites only plus a single ECDHE-RSA fallback.
+            "label": "Android",
+            "ciphers": "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-RSA-AES128-GCM-SHA256",
+            "alpn": ["http/1.1"],
+        },
+    }
+
+    def normalize_tls_profile(value):
+        key = str(value or "default").strip().lower()
+        return key if key in TLS_PROFILES else "default"
+
+    def tls_profile_label(value):
+        return TLS_PROFILES.get(normalize_tls_profile(value), TLS_PROFILES["default"])["label"]
+
+    # Built SSLContexts are reusable; cache them so a reconnect does not rebuild.
+    _TLS_CONTEXT_CACHE = {}
+
+    def build_tls_context(profile_key):
+        """Return an ssl.SSLContext for a TLS profile, or None for Python's own
+        default (profile_key "default"/unknown). None means aiohttp's default."""
+        key = normalize_tls_profile(profile_key)
+        profile = TLS_PROFILES[key]
+        ciphers = profile.get("ciphers")
+        if not ciphers:
+            return None  # Python/aiohttp default context.
+        if key in _TLS_CONTEXT_CACHE:
+            return _TLS_CONTEXT_CACHE[key]
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = True
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            ctx.load_default_certs()
+            ctx.set_ciphers(ciphers)
+            try:
+                ctx.set_alpn_protocols(profile.get("alpn") or ["http/1.1"])
+            except NotImplementedError:
+                pass
+            _TLS_CONTEXT_CACHE[key] = ctx
+            return ctx
+        except Exception as error:
+            print(f"{LOG_PREFIX} Could not build TLS context '{key}': {error}; using default.", type_="ERROR")
+            return None
 
     STATUS_ORDER = ["online", "idle", "dnd"]
     STATUS_LABELS = {"online": "Online", "idle": "Idle", "dnd": "DND"}
@@ -315,32 +488,29 @@ def token_utils_script():
             icon = f":{emoji['name']}:" if emoji.get("id") else emoji["name"]
         return " ".join(part for part in (icon, text) if part)
 
-    def build_identify_properties():
-        """Properties sent in IDENTIFY (op 2): the standard desktop client."""
-        return {
-            "os": "Windows",
-            "browser": "Discord Client",
-            "release_channel": "stable",
-            "client_version": "1.0.9175",
-            "os_version": "10.0.22631",
-            "os_arch": "x64",
-            "app_arch": "x64",
-            "system_locale": "en-US",
-            "browser_user_agent": DESKTOP_USER_AGENT,
-            "browser_version": "32.2.7",
-            "client_build_number": 356945,
-            "native_build_number": 56903,
-            "client_event_source": None,
-        }
+    def build_identify_properties(platform="desktop", device_vendor_id=None):
+        """Properties sent in IDENTIFY (op 2) for the chosen real client profile.
+        Mobile carries a persistent per-account device_vendor_id (VC Manager)."""
+        plat_key = normalize_platform(platform)
+        props = dict(get_client_profile(plat_key)["properties"])
+        if plat_key == "mobile" and device_vendor_id:
+            props["device_vendor_id"] = str(device_vendor_id)
+        return props
 
-    def build_discord_rest_headers(token_value, json_body=False):
-        """REST headers with X-Super-Properties, copied from VC Manager."""
+    def build_discord_rest_headers(token_value, platform="desktop", json_body=False, device_vendor_id=None):
+        """REST headers with X-Super-Properties, copied from VC Manager. The
+        X-Super-Properties / User-Agent follow the account's platform profile."""
+        plat_key = normalize_platform(platform)
+        profile = get_client_profile(plat_key)
         super_props = base64.b64encode(
-            json.dumps(build_identify_properties(), separators=(",", ":")).encode("utf-8")
+            json.dumps(
+                build_identify_properties(plat_key, device_vendor_id),
+                separators=(",", ":"),
+            ).encode("utf-8")
         ).decode("ascii")
         headers = {
             "Authorization": token_value,
-            "User-Agent": DESKTOP_USER_AGENT,
+            "User-Agent": profile["user_agent"],
             "X-Super-Properties": super_props,
             "X-Discord-Locale": "en-US",
         }
@@ -348,12 +518,17 @@ def token_utils_script():
             headers["Content-Type"] = "application/json"
         return headers
 
-    async def verify_token(token_value):
+    async def verify_token(token_value, platform="desktop", device_vendor_id=None, tls_profile="default"):
         """Verify a token via REST GET /users/@me before saving or opening the
         gateway, exactly like VC Manager (verify_discord_token). Returns
         (ok, payload, error_message). Uses its own short-lived ClientSession with
-        a 12s total timeout and closes it; never the gateway http_session."""
-        headers = build_discord_rest_headers(token_value)
+        a 12s total timeout and closes it; never the gateway http_session. The
+        REST request uses the account's platform headers and TLS profile so the
+        REST fingerprint matches the gateway (add-flow default: desktop/default)."""
+        headers = build_discord_rest_headers(
+            token_value, platform=platform, device_vendor_id=device_vendor_id
+        )
+        tls_ctx = build_tls_context(tls_profile)
         timeout = aiohttp.ClientTimeout(total=12)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -361,6 +536,7 @@ def token_utils_script():
                     "https://discord.com/api/v10/users/@me",
                     headers=headers,
                     allow_redirects=False,
+                    ssl=tls_ctx,
                 ) as response:
                     try:
                         payload = await response.json(content_type=None)
@@ -562,6 +738,9 @@ def token_utils_script():
             "valid": True,
             "enabled": True,
             "status": "online",
+            "platform": "desktop",
+            "device_vendor_id": "",
+            "tls_profile": "default",
             "user_id": user_id,
             "username": username or "Account",
             "display_name": display_name,
@@ -1118,6 +1297,8 @@ def token_utils_script():
       A.states = A.states || {};
       A.pageSize = 8;
       A.STATUS = [['online','Online'],['idle','Idle'],['dnd','DND']];
+      A.PLATFORM = __NTU_PLATFORM_OPTIONS__;
+      A.TLS = __NTU_TLS_OPTIONS__;
       A.COLORS = { online:'#23a55a', idle:'#f0b232', dnd:'#f23f43', offline:'#8a8f98' };
 
       A.update = function(pagerId, rows){
@@ -1244,13 +1425,23 @@ def token_utils_script():
           var setBtn = document.createElement('button');
           setBtn.type = 'button'; setBtn.className = 'ntu-btn'; setBtn.textContent = 'Set Status';
           setBtn.addEventListener('click', function(e){ e.stopPropagation(); A.rowAction(pagerId, item.id, 'custom-status', ''); });
+          var platformSel = A.mkSelect(A.PLATFORM, item.platform || 'desktop', function(){
+            A.rowAction(pagerId, item.id, 'platform', this.value);
+          });
+          platformSel.title = 'Client platform (desktop / web / mobile)';
+          var tlsSel = A.mkSelect(A.TLS, item.tls_profile || 'default', function(){
+            A.rowAction(pagerId, item.id, 'tls', this.value);
+          });
+          tlsSel.title = 'TLS fingerprint profile';
           var toggleBtn = document.createElement('button');
           toggleBtn.type = 'button';
           toggleBtn.className = 'ntu-btn ' + (item.enabled ? 'ntu-btn-on' : 'ntu-btn-off');
           toggleBtn.textContent = item.enabled ? 'Disable' : 'Enable';
           toggleBtn.disabled = (item.valid === false) && !item.enabled;
           toggleBtn.addEventListener('click', function(e){ e.stopPropagation(); A.rowAction(pagerId, item.id, 'toggle', ''); });
-          ctrls.appendChild(statusSel); ctrls.appendChild(setBtn); ctrls.appendChild(toggleBtn);
+          ctrls.appendChild(statusSel); ctrls.appendChild(setBtn);
+          ctrls.appendChild(platformSel); ctrls.appendChild(tlsSel);
+          ctrls.appendChild(toggleBtn);
 
           // menu (small, sits next to Enable/Disable)
           var menuBtn = document.createElement('button');
@@ -1277,7 +1468,14 @@ def token_utils_script():
     """
 
     def ntu_helpers_js():
-        return NTU_HELPERS_JS.replace("__NTU_CSS__", json.dumps(NTU_CSS))
+        platform_options = [[key, PLATFORM_LABELS[key]] for key in VALID_PLATFORMS]
+        tls_options = [[key, TLS_PROFILES[key]["label"]] for key in TLS_PROFILES]
+        return (
+            NTU_HELPERS_JS
+            .replace("__NTU_CSS__", json.dumps(NTU_CSS))
+            .replace("__NTU_PLATFORM_OPTIONS__", json.dumps(platform_options))
+            .replace("__NTU_TLS_OPTIONS__", json.dumps(tls_options))
+        )
 
     def get_cui_templates():
         templates = {}
@@ -1754,12 +1952,12 @@ def token_utils_script():
     class AccountInfoModal:
         _init_params = [
             "self", "popup_id", "account_id", "token", "username", "display_name",
-            "user_id", "status_label", "avatar_url", "created",
+            "user_id", "status_label", "platform_label", "tls_label", "avatar_url", "created",
         ]
 
         def __init__(self, popup_id=None, account_id=None, token=None, username=None,
                      display_name=None, user_id=None, status_label=None,
-                     avatar_url=None, created=None):
+                     platform_label=None, tls_label=None, avatar_url=None, created=None):
             self.html = """
                 <div style="position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;padding:14px;background:rgba(0,0,0,.72);backdrop-filter:blur(5px);">
                     <div class="ntu-modal">
@@ -1773,6 +1971,8 @@ def token_utils_script():
                         <div class="ntu-info-grid">
                             <div class="ntu-info-item"><span>User ID</span><span>${data.user_id}</span></div>
                             <div class="ntu-info-item"><span>Status</span><span>${data.status_label}</span></div>
+                            <div class="ntu-info-item"><span>Platform</span><span>${data.platform_label}</span></div>
+                            <div class="ntu-info-item"><span>TLS profile</span><span>${data.tls_label}</span></div>
                             <div class="ntu-info-item"><span>Added</span><span>${data.created}</span></div>
                         </div>
                         <div class="ntu-modal-err" data-ntu-err></div>
@@ -1953,6 +2153,11 @@ def token_utils_script():
             self.status = str(record.get("status") or "online")
             if self.status not in STATUS_LABELS:
                 self.status = "online"
+            # Real-client platform (desktop/web/mobile) and per-account TLS
+            # fingerprint profile. Old records without these default safely.
+            self.platform = normalize_platform(record.get("platform"))
+            self.device_vendor_id = str(record.get("device_vendor_id") or "")
+            self.tls_profile = normalize_tls_profile(record.get("tls_profile"))
             self.user_id = str(record.get("user_id") or "") or None
             self.username = str(record.get("username") or "")
             self.display_name = str(record.get("display_name") or record.get("name") or "")
@@ -2097,6 +2302,57 @@ def token_utils_script():
                 return await self.send_presence()
             return False
 
+        # ---- platform / TLS fingerprint ----
+        async def force_reconnect(self):
+            """Drop the current gateway connection and open a fresh one. Ported
+            from VC Manager: cancel the reconnect loop, close the socket (4000),
+            null the ws, then start the gateway again. Used when the platform or
+            TLS fingerprint changes and the live connection must be rebuilt."""
+            self._terminal_failure = False
+            self._reconnect_attempts = 0
+            self._retry_delay = None
+            if self.reconnect_task and not self.reconnect_task.done():
+                self.reconnect_task.cancel()
+            self.reconnect_task = None
+            self._cancel_login_timeout()
+            old_ws = self.ws
+            if old_ws is not None and not old_ws.closed:
+                try:
+                    await old_ws.close(code=4000, message=b"platform/tls change")
+                except Exception:
+                    pass
+            if self.ws is old_ws:
+                self.ws = None
+            self._closing = False
+            self._starting = False
+            return await self.start_gateway()
+
+        async def set_platform(self, platform_value):
+            """Switch the account's real-client platform and reconnect fresh.
+            A gateway session cannot be resumed across platforms (Discord
+            invalidates it), so the stored session is cleared first."""
+            plat = normalize_platform(platform_value)
+            if plat == self.platform:
+                return True
+            self.platform = plat
+            update_saved_token(self.record_id, platform=plat)
+            # Resume across a different platform is invalid - force a new IDENTIFY.
+            self._clear_gateway_session()
+            return await self.force_reconnect()
+
+        async def set_tls_profile(self, tls_value):
+            """Switch the account's TLS fingerprint profile and reconnect so the
+            new ClientSession/ws_connect uses the new SSLContext. The stored
+            gateway session is cleared so a fresh connection (new TLS handshake)
+            is made rather than a RESUME on the old transport."""
+            key = normalize_tls_profile(tls_value)
+            if key == self.tls_profile:
+                return True
+            self.tls_profile = key
+            update_saved_token(self.record_id, tls_profile=key)
+            self._clear_gateway_session()
+            return await self.force_reconnect()
+
         def _mark_invalid(self):
             update_saved_token(self.record_id, valid=False)
             _ui_refresh()
@@ -2124,6 +2380,16 @@ def token_utils_script():
             )
             self._set_conn("Ready")
 
+        def _ensure_device_vendor_id(self):
+            """Mobile needs a stable device_vendor_id; generate and persist one
+            on first need (VC Manager keeps it per-account for the life of the
+            token)."""
+            if not self.device_vendor_id:
+                self.device_vendor_id = str(uuid.uuid4())
+                if self.record_id:
+                    update_saved_token(self.record_id, device_vendor_id=self.device_vendor_id)
+            return self.device_vendor_id
+
         # ---- gateway handshake ----
         async def _send_login(self, gateway_ws):
             if self._resume_on_hello and self.session_id and self.sequence is not None:
@@ -2132,12 +2398,13 @@ def token_utils_script():
                     "d": {"token": self.token, "session_id": self.session_id, "seq": self.sequence},
                 })
             else:
+                vendor_id = self._ensure_device_vendor_id() if self.platform == "mobile" else None
                 await gateway_ws.send_json({
                     "op": 2,
                     "d": {
                         "token": self.token,
                         "capabilities": 16381,
-                        "properties": build_identify_properties(),
+                        "properties": build_identify_properties(self.platform, vendor_id),
                         "presence": self._presence_payload(),
                         "compress": False,
                     },
@@ -2302,7 +2569,8 @@ def token_utils_script():
                                 autoclose=True,
                                 autoping=True,
                                 max_msg_size=0,
-                                headers={"User-Agent": DESKTOP_USER_AGENT},
+                                headers={"User-Agent": get_client_profile(self.platform)["user_agent"]},
+                                ssl=build_tls_context(self.tls_profile),
                             ),
                             timeout=20,
                         )
@@ -2879,6 +3147,8 @@ def token_utils_script():
 
     def open_account_info_modal(record):
         status = str(record.get("status") or "online")
+        platform = normalize_platform(record.get("platform"))
+        tls = normalize_tls_profile(record.get("tls_profile"))
         tab.accountinfomodal(
             popup_id="ntu-pop-" + uuid.uuid4().hex,
             account_id=str(record.get("id") or ""),
@@ -2887,7 +3157,8 @@ def token_utils_script():
             display_name=html_escape(str(record.get("display_name") or record.get("name") or "Account")),
             user_id=html_escape(str(record.get("user_id") or "-")),
             status_label=STATUS_LABELS.get(status, "Online"),
-
+            platform_label=html_escape(PLATFORM_LABELS.get(platform, "Desktop")),
+            tls_label=html_escape(tls_profile_label(tls)),
             avatar_url=html_escape(str(record.get("avatar_url") or avatar_url_for(record.get("user_id"), None))),
             created=html_escape(_format_created(record.get("created_at"))),
         )
@@ -2961,6 +3232,47 @@ def token_utils_script():
                         tab.toast("Can't enable", "This token is invalid. Delete it and add a fresh one.", "ERROR")
             else:
                 await stop_session(tid, offline=True)
+            _ui_refresh()
+        elif action == "platform":
+            new_plat = normalize_platform(value)
+            update_saved_token(tid, platform=new_plat)
+            enabled = bool(record.get("enabled", True))
+            valid = bool(record.get("valid", True))
+            live = (
+                session is not None
+                and enabled and valid
+                and not session._terminal_failure
+                and session.ws is not None and not session.ws.closed
+            )
+            if live:
+                await session.set_platform(new_plat)
+                tab.toast("Platform changed", f"{PLATFORM_LABELS[new_plat]} - reconnecting this account.", "SUCCESS")
+            else:
+                if session is not None:
+                    session.platform = new_plat
+                    # Resume across platforms is invalid - force a fresh IDENTIFY next time.
+                    session._clear_gateway_session()
+                tab.toast("Platform saved", f"{PLATFORM_LABELS[new_plat]} saved. It applies when the account connects.", "INFO")
+            _ui_refresh()
+        elif action == "tls":
+            new_tls = normalize_tls_profile(value)
+            update_saved_token(tid, tls_profile=new_tls)
+            enabled = bool(record.get("enabled", True))
+            valid = bool(record.get("valid", True))
+            live = (
+                session is not None
+                and enabled and valid
+                and not session._terminal_failure
+                and session.ws is not None and not session.ws.closed
+            )
+            if live:
+                await session.set_tls_profile(new_tls)
+                tab.toast("TLS profile changed", f"{tls_profile_label(new_tls)} - reconnecting this account.", "SUCCESS")
+            else:
+                if session is not None:
+                    session.tls_profile = new_tls
+                    session._clear_gateway_session()
+                tab.toast("TLS profile saved", f"{tls_profile_label(new_tls)} saved. It applies when the account connects.", "INFO")
             _ui_refresh()
         elif action == "info":
             fresh = find_token(load_tokens(), tid)
@@ -3036,6 +3348,8 @@ def token_utils_script():
                 "display_name": str(item.get("display_name") or item.get("name") or item.get("username") or "Account"),
                 "username": str(item.get("username") or ""),
                 "status": str(item.get("status") or "online"),
+                "platform": normalize_platform(item.get("platform")),
+                "tls_profile": normalize_tls_profile(item.get("tls_profile")),
                 "custom_status": custom_status_label(item.get("custom_status_text"), item.get("custom_status_emoji")),
                 "enabled": enabled,
                 "valid": valid,
