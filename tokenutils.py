@@ -45,6 +45,7 @@ def token_utils_script():
     # separate global and local namespaces, which can hide module imports from
     # callbacks fired on worker threads.
     import asyncio
+    import base64
     import inspect
     import json
     import os
@@ -167,13 +168,52 @@ def token_utils_script():
     # ==================== PLATFORMS ====================
     # IDENTIFY property overrides per spoofed platform (from PlatformSpoofer).
     PLATFORM_PROPERTIES = {
-        "android": {"browser": "Discord Android"},
-        "ios": {"browser": "Discord iOS"},
-        "desktop": {"browser": "Discord Client"},
-        "web": {"browser": "Discord Web"},
-        "xbox": {"browser": "Discord Embedded"},
-        "playstation": {"browser": "Discord Embedded"},
-        "vr": {"os": "android", "browser": "Discord VR", "device": "Discord VR"},
+        "android": {"os": "Android", "browser": "Discord Android", "device": "Pixel 8 Pro",
+                    "system_locale": "en-US", "client_version": "262.5 - rn", "release_channel": "googleRelease",
+                    "os_version": "14", "os_sdk_version": "34", "client_build_number": 262205,
+                    "client_event_source": None, "_user_agent": "Discord-Android/262205;RNA", "_kind": "mobile"},
+        "ios": {"os": "iOS", "browser": "Discord iOS", "device": "iPhone 15 Pro",
+                "system_locale": "en-US", "client_version": "262.5", "release_channel": "appleRelease",
+                "os_version": "17.4.1", "os_sdk_version": "21D61", "client_build_number": 262205,
+                "client_event_source": None,
+                "_user_agent": "Discord-iOS/262205;RNA", "_kind": "mobile"},
+        "desktop": {"os": "Windows", "browser": "Discord Client", "release_channel": "stable",
+                    "client_version": "1.0.9175", "os_version": "10.0.22631", "os_arch": "x64",
+                    "app_arch": "x64", "system_locale": "en-US",
+                    "browser_user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                           "(KHTML, like Gecko) discord/1.0.9175 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36"),
+                    "browser_version": "32.2.7", "client_build_number": 356945,
+                    "native_build_number": 56903, "client_event_source": None,
+                    "_user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                    "(KHTML, like Gecko) discord/1.0.9175 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36"),
+                    "_kind": "desktop"},
+        "web": {"os": "Windows", "browser": "Chrome", "device": "", "system_locale": "en-US",
+                "browser_user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+                "browser_version": "131.0.0.0", "os_version": "10", "referrer": "",
+                "referring_domain": "", "referrer_current": "", "referring_domain_current": "",
+                "release_channel": "stable", "client_build_number": 356945,
+                "client_event_source": None,
+                "_user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+                "_kind": "web"},
+        "xbox": {"os": "Xbox", "browser": "Discord Embedded", "release_channel": "stable",
+                 "system_locale": "en-US", "client_version": "1.0.9175", "client_build_number": 356945,
+                 "client_event_source": None,
+                 "_user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                 "(KHTML, like Gecko) discord/1.0.9175 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36"),
+                 "_kind": "desktop"},
+        "playstation": {"os": "PlayStation", "browser": "Discord Embedded", "release_channel": "stable",
+                        "system_locale": "en-US", "client_version": "1.0.9175", "client_build_number": 356945,
+                        "client_event_source": None,
+                        "_user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                        "(KHTML, like Gecko) discord/1.0.9175 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36"),
+                        "_kind": "desktop"},
+        "vr": {"os": "Android", "browser": "Discord VR", "device": "Discord VR",
+               "system_locale": "en-US", "client_version": "262.5 - rn", "release_channel": "googleRelease",
+               "os_version": "14", "os_sdk_version": "34", "client_build_number": 262205,
+               "client_event_source": None,
+               "_user_agent": "Discord-Android/262205;RNA", "_kind": "mobile"},
     }
     PLATFORM_ORDER = ["android", "ios", "desktop", "web", "xbox", "playstation", "vr"]
     PLATFORM_LABELS = {
@@ -189,11 +229,34 @@ def token_utils_script():
     STATUS_LABELS = {"online": "Online", "idle": "Idle", "dnd": "DND"}
     STATUS_COLORS = {"online": "#23a55a", "idle": "#f0b232", "dnd": "#f23f43"}
 
-    def build_identify_properties(platform):
-        """Merge the platform override over a minimal, realistic base."""
-        base = {"os": "Windows", "browser": "Discord Client", "device": ""}
-        override = PLATFORM_PROPERTIES.get(platform, PLATFORM_PROPERTIES["desktop"])
-        return {**base, **override}
+    def get_client_profile(platform="desktop"):
+        """Full client profile (properties + user agent) for a platform, copied
+        from how VC Manager builds its gateway and REST identities."""
+        key = str(platform or "desktop").strip().lower()
+        return PLATFORM_PROPERTIES.get(key, PLATFORM_PROPERTIES["desktop"])
+
+    def build_identify_properties(platform, device_vendor_id=None):
+        """Properties sent in IDENTIFY (op 2). Internal keys are stripped."""
+        props = {k: v for k, v in get_client_profile(platform).items() if not k.startswith("_")}
+        if str(platform or "").lower() in ("android", "vr") and device_vendor_id:
+            props["device_vendor_id"] = str(device_vendor_id)
+        return props
+
+    def build_discord_rest_headers(token_value, platform="desktop", device_vendor_id=None, json_body=False):
+        """REST headers with X-Super-Properties, copied from VC Manager."""
+        props = build_identify_properties(platform, device_vendor_id)
+        super_props = base64.b64encode(
+            json.dumps(props, separators=(",", ":")).encode("utf-8")
+        ).decode("ascii")
+        headers = {
+            "Authorization": token_value,
+            "User-Agent": get_client_profile(platform).get("_user_agent", "Mozilla/5.0"),
+            "X-Super-Properties": super_props,
+            "X-Discord-Locale": "en-US",
+        }
+        if json_body:
+            headers["Content-Type"] = "application/json"
+        return headers
 
     def avatar_url_for(user_id, avatar_hash):
         """CDN avatar URL (gif for animated), or the embed fallback by index."""
@@ -330,27 +393,31 @@ def token_utils_script():
             "username": username,
             "display_name": global_name,
             "avatar_url": avatar_url_for(user_id, avatar_hash),
+            "device_vendor_id": uuid.uuid4().hex,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
 
     # ==================== TOKEN VERIFICATION ====================
-    async def verify_token(token):
-        """GET /users/@me with the token. Returns a verification result dict."""
+    async def verify_token(token, platform="desktop", device_vendor_id=None):
+        """GET /users/@me with full client headers (X-Super-Properties etc.),
+        the same way VC Manager verifies a token before opening a gateway."""
         token = str(token or "").strip()
         if not token:
             return {"ok": False, "reason": "invalid"}
-        timeout = aiohttp.ClientTimeout(total=15)
-        headers = {"Authorization": token}
+        timeout = aiohttp.ClientTimeout(total=12)
+        headers = build_discord_rest_headers(token, platform=platform, device_vendor_id=device_vendor_id)
         url = "https://discord.com/api/v10/users/@me"
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url, headers=headers) as response:
-                    if response.status == 200:
-                        try:
-                            payload = await response.json(content_type=None)
-                        except Exception:
-                            payload = {}
-                        payload = payload if isinstance(payload, dict) else {}
+                async with session.get(url, headers=headers, allow_redirects=False) as response:
+                    try:
+                        payload = await response.json(content_type=None)
+                    except Exception:
+                        payload = None
+                    payload = payload if isinstance(payload, dict) else {}
+                    if response.status == 200 and payload.get("id"):
+                        if payload.get("bot"):
+                            return {"ok": False, "reason": "bot"}
                         return {
                             "ok": True,
                             "user_id": str(payload.get("id") or ""),
@@ -360,6 +427,8 @@ def token_utils_script():
                         }
                     if response.status == 401:
                         return {"ok": False, "reason": "invalid"}
+                    if response.status == 403:
+                        return {"ok": False, "reason": "forbidden", "status": response.status}
                     if response.status == 429:
                         return {"ok": False, "reason": "ratelimited", "status": response.status}
                     return {"ok": False, "reason": "rejected", "status": response.status}
@@ -1514,6 +1583,7 @@ def token_utils_script():
             self.platform = str(record.get("platform") or "desktop")
             if self.platform not in PLATFORM_PROPERTIES:
                 self.platform = "desktop"
+            self.device_vendor_id = str(record.get("device_vendor_id") or uuid.uuid4())
             self.user_id = str(record.get("user_id") or "") or None
             self.username = str(record.get("username") or "")
             self.display_name = str(record.get("display_name") or record.get("name") or "")
@@ -1616,12 +1686,20 @@ def token_utils_script():
 
         # ---- presence / platform ----
         def _presence_payload(self, status=None):
-            return {"status": status or self.status, "since": 0, "activities": [], "afk": False}
+            status_value = status or self.status
+            return {
+                "status": status_value,
+                "since": int(time.time() * 1000) if status_value == "idle" else 0,
+                "activities": [],
+                "afk": status_value == "idle",
+            }
 
         async def send_presence(self, status=None):
+            if status is not None and status in STATUS_LABELS:
+                self.status = status
             if self.ws and not self.ws.closed:
                 try:
-                    await self.ws.send_json({"op": 3, "d": self._presence_payload(status)})
+                    await self.ws.send_json({"op": 3, "d": self._presence_payload()})
                     return True
                 except Exception as error:
                     print(f"{LOG_PREFIX} Could not update presence for {self.name}: {error}", type_="ERROR")
@@ -1658,6 +1736,7 @@ def token_utils_script():
                 username=self.username,
                 display_name=self.display_name,
                 avatar_url=self.avatar_url,
+                device_vendor_id=self.device_vendor_id,
             )
             self._set_conn("Ready")
 
@@ -1674,8 +1753,9 @@ def token_utils_script():
                     "d": {
                         "token": self.token,
                         "capabilities": 16381,
-                        "properties": build_identify_properties(self.platform),
+                        "properties": build_identify_properties(self.platform, self.device_vendor_id),
                         "presence": self._presence_payload(),
+                        "compress": False,
                     },
                 })
             self._start_login_timeout(gateway_ws)
@@ -1814,7 +1894,12 @@ def token_utils_script():
                     try:
                         self.ws = await asyncio.wait_for(
                             self.http_session.ws_connect(
-                                gateway_url, heartbeat=None, autoclose=True, autoping=True,
+                                gateway_url,
+                                heartbeat=None,
+                                autoclose=True,
+                                autoping=True,
+                                max_msg_size=0,
+                                headers={"User-Agent": get_client_profile(self.platform).get("_user_agent", "Mozilla/5.0")},
                             ),
                             timeout=20,
                         )
@@ -2549,6 +2634,7 @@ def token_utils_script():
         selected_items=["desktop"], mode="single", full_width=True,
     )
     apply_all_button = accounts_card.create_ui_element(UI.Button, label="Apply to all", color="primary", variant="bordered", full_width=True)
+    set_status_all_button = accounts_card.create_ui_element(UI.Button, label="Set Status", color="default", variant="bordered", full_width=True)
 
     def on_status_all(selected):
         choice = (selected or ["online"])[0]
@@ -2560,6 +2646,33 @@ def token_utils_script():
 
     status_all.onChange = on_status_all
     platform_all.onChange = on_platform_all
+
+    async def on_set_status_all():
+        """Push the chosen status to every live session now (presence op 3),
+        without touching platforms."""
+        if set_status_all_button.loading:
+            return
+        set_status_all_button.loading = True
+        try:
+            new_status = apply_pending["status"]
+            data = load_tokens()
+            for item in data.get("tokens", []):
+                tid = str(item.get("id") or "")
+                update_saved_token(tid, status=new_status)
+                session = sessions.get(tid)
+                if session is not None:
+                    session.status = new_status
+                    await session.send_presence()
+            _ui_refresh()
+            tab.toast(
+                "Status applied",
+                f"All accounts set to {STATUS_LABELS[new_status]}.",
+                "SUCCESS",
+            )
+        finally:
+            set_status_all_button.loading = False
+
+    set_status_all_button.onClick = on_set_status_all
 
     async def on_apply_all():
         if apply_all_button.loading:
