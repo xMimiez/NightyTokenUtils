@@ -1,6 +1,13 @@
-# Token Utils V0.0.4 - multi-account session/presence manager for Nighty
+# Token Utils V0.0.5 - multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
 
+# --- V0.0.5 ---
+# - Fix: valid tokens were rejected as "not a Discord token". The syntax gate
+#   is now lenient: any token of 30+ chars with three non-empty dot-separated
+#   parts is accepted. The user id is still decoded from the first segment
+#   when possible (any length, standard or URL-safe base64); when it cannot be
+#   decoded the token is still added and the gateway IDENTIFY decides.
+#
 # --- V0.0.4 ---
 # - Fix: adding a token no longer kills it. The add flows used to verify the
 #   token with GET /users/@me and then IDENTIFY on the gateway a moment later;
@@ -90,7 +97,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.4"
+    SCRIPT_VERSION = "0.0.5"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -365,22 +372,30 @@ def token_utils_script():
     # Discord's anti-abuse punishes by invalidating the token. The gateway
     # IDENTIFY is the verification: a bad token closes with 4004 (or a 401
     # handshake / repeated login timeouts) and is marked invalid.
+    def token_shaped(token):
+        """Structural gate only: 30+ chars and three non-empty dot-separated
+        parts. Everything else is left to the gateway IDENTIFY."""
+        token = str(token or "").strip()
+        if len(token) < 30:
+            return False
+        parts = token.split(".")
+        return len(parts) == 3 and all(part.strip() for part in parts)
+
     def token_user_id(token):
-        """User id decoded from the token's first segment, or "" if the token
-        is not shaped like a Discord user token. Pure syntax check."""
+        """User id decoded from the token's first segment, or "" when it
+        cannot be decoded. Never a reason to reject the token on its own."""
         parts = str(token or "").strip().split(".")
         if len(parts) != 3 or not all(parts):
             return ""
-        first = parts[0]
-        if not 17 <= len(first) <= 25:
+        first = parts[0].strip()
+        if not 5 <= len(first) <= 32:
             return ""
-        padded = first + "=" * (-len(first) % 4)
-        for decode in (
-            lambda value: base64.b64decode(value, validate=True),
-            base64.urlsafe_b64decode,
-        ):
+        padded = first.rstrip("=") + "=" * (-len(first.rstrip("=")) % 4)
+        # URL-safe first: with validate=False the standard alphabet would
+        # silently drop "-"/"_" and could decode to the wrong digits.
+        for altchars in (b"-_", None):
             try:
-                text = decode(padded).decode("ascii")
+                text = base64.b64decode(padded, altchars=altchars, validate=False).decode("ascii")
             except (ValueError, TypeError):
                 continue
             if text.isdigit():
@@ -2229,12 +2244,13 @@ def token_utils_script():
             _popup_error(popup_id, "That does not look like a Discord token.")
             tab.toast("Invalid token", "Paste a full Discord token.", "ERROR")
             return
-        # Syntax check only: no REST call before IDENTIFY (see token_user_id).
-        user_id = token_user_id(token)
-        if not user_id:
+        # Structural check only: no REST call before IDENTIFY (see token_user_id).
+        if not token_shaped(token):
             _popup_error(popup_id, "That does not look like a Discord token.")
             tab.toast("Invalid token", "That is not a valid Discord token format.", "ERROR")
             return
+        # "" when the first segment does not decode; the token is still added.
+        user_id = token_user_id(token)
         outcome = "added"
         record = None
         with file_lock:
@@ -2242,7 +2258,7 @@ def token_utils_script():
             tokens = data.setdefault("tokens", [])
             if any(str(item.get("token") or "") == token for item in tokens):
                 outcome = "duplicate"
-            elif any(str(item.get("user_id") or "") == user_id for item in tokens):
+            elif user_id and any(str(item.get("user_id") or "") == user_id for item in tokens):
                 outcome = "duplicate"
             else:
                 record = build_record(token)
@@ -2285,16 +2301,18 @@ def token_utils_script():
         new_users = set()
         for index, token in enumerate(unique):
             _popup_progress(popup_id, f"Checking {index + 1}/{total}...")
-            if len(token) < 30 or token in existing_tokens:
+            # Structural check only: no REST call before IDENTIFY.
+            if not token_shaped(token) or token in existing_tokens:
                 skipped += 1
                 continue
-            # Syntax check only: no REST call before IDENTIFY.
+            # "" when the first segment does not decode; only dedupe real ids.
             user_id = token_user_id(token)
-            if not user_id or user_id in existing_users or user_id in new_users:
+            if user_id and (user_id in existing_users or user_id in new_users):
                 skipped += 1
                 continue
             new_records.append(build_record(token))
-            new_users.add(user_id)
+            if user_id:
+                new_users.add(user_id)
             existing_tokens.add(token)
             added += 1
 
