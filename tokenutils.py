@@ -1,0 +1,2571 @@
+# Token Utils V0.0.1 - multi-account session/presence manager for Nighty
+# by Mime | <@957164619061932045>
+
+# --- V0.0.1 ---
+# - Initial release.
+# - Keep multiple Discord accounts online from one Nighty tab. Each saved token
+#   opens its own gateway session (IDENTIFY op2, heartbeat op1, presence op3) and
+#   reconnects on its own with exponential backoff and jitter.
+# - Per-account status (online / idle / dnd) and platform (Android, iOS, Desktop,
+#   Web, Xbox, PlayStation, VR). Changing a platform re-identifies that session so
+#   Discord shows the new client. "Apply to all" writes every account at once;
+#   per-row controls override just that account afterwards.
+# - Add one token or paste many at once. Every token is verified against
+#   /users/@me before it is saved. Invalid tokens are flagged, never retried.
+# - Display cards use CUI custom elements; every button, select and input a phone
+#   has to tap is a native Nighty control. One stacked column, full-width cards.
+# - Update notice: once per load, reads SCRIPT_VERSION from the project's main
+#   branch and shows a Later / Open repository dialog when a newer version exists.
+#   Nothing is downloaded or run. Raw tokens are never written to the log.
+
+@nightyScript(
+    name="Token Utils",
+    author="Mime | <@957164619061932045>",
+    description="Keep multiple accounts online with per-account status and platform controls.",
+    usage="UI tab: Token Utils"
+)
+def token_utils_script():
+    """
+    TOKEN UTILS
+    -----------
+    A multi-account session / presence manager for Nighty. Saved user tokens are
+    kept online through their own Discord gateway sessions, each with an
+    independent status and spoofed platform. The whole tool lives in one custom
+    Nighty tab ("Token Utils").
+
+    Display cards are drawn with the CUI custom-element layer copied from the
+    VC Manager script. Every interactive control is a native Nighty UI element so
+    the tab stays usable on the mobile app.
+
+    Secondary user tokens are stored locally in the Nighty scripts JSON directory.
+    Keep that directory private. Tokens are never written to the Nighty console.
+    """
+
+    # Keep every import inside the Nighty entry point. Nighty gives scripts
+    # separate global and local namespaces, which can hide module imports from
+    # callbacks fired on worker threads.
+    import asyncio
+    import inspect
+    import json
+    import os
+    import random
+    import re
+    import threading
+    import time
+    import uuid
+    from datetime import datetime, timezone
+    from html import escape as html_escape
+    from pathlib import Path
+
+    import aiohttp
+
+    SCRIPT_VERSION = "0.0.1"
+    PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
+    VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
+
+    LOG_PREFIX = "[Token Utils]"
+
+    # ==================== RELOAD-SAFE RUNTIME ====================
+    # Nighty replaces scripts in the same Python process. Cancel tasks and close
+    # gateway sessions from the previous Token Utils load so old loops stop
+    # updating the tab and old websockets do not linger.
+    runtime_key = "_token_utils_runtime"
+    previous_runtime = getattr(bot, runtime_key, None)
+    previous_sessions = []
+    if isinstance(previous_runtime, dict):
+        previous_by_id = previous_runtime.get("sessions", {})
+        if isinstance(previous_by_id, dict):
+            previous_sessions = list(previous_by_id.values())
+        for event_name, previous_listener in previous_runtime.get("listeners", ()):
+            try:
+                bot.remove_listener(previous_listener, event_name)
+            except Exception as error:
+                print(f"{LOG_PREFIX} Could not remove a stale {event_name} listener: {error}", type_="ERROR")
+        for previous_task in list(previous_runtime.get("tasks", ())):
+            try:
+                if previous_task and not previous_task.done():
+                    previous_loop = previous_task.get_loop() if hasattr(previous_task, "get_loop") else None
+                    if previous_loop and previous_loop.is_running():
+                        previous_loop.call_soon_threadsafe(previous_task.cancel)
+                    else:
+                        previous_task.cancel()
+            except Exception as error:
+                print(f"{LOG_PREFIX} Could not stop a stale task: {error}", type_="ERROR")
+
+    runtime_state = {
+        "tasks": set(),
+        "sessions": {},
+        "listeners": [],
+        "backed_up_files": set(),
+        "generation": uuid.uuid4().hex,
+    }
+    setattr(bot, runtime_key, runtime_state)
+    sessions = runtime_state["sessions"]
+
+    def safe_create_task(coro):
+        """Schedule a coroutine on Nighty's loop from any thread and track it."""
+        task = None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        try:
+            bot_loop = getattr(bot, "loop", None)
+        except Exception:
+            bot_loop = None
+        try:
+            if bot_loop and bot_loop.is_running():
+                if running_loop is bot_loop:
+                    task = bot_loop.create_task(coro)
+                else:
+                    # Nighty may invoke callbacks from worker threads, which may
+                    # have no event loop of their own.
+                    task = asyncio.run_coroutine_threadsafe(coro, bot_loop)
+            elif running_loop and running_loop.is_running():
+                task = running_loop.create_task(coro)
+        except Exception as error:
+            print(f"{LOG_PREFIX} Could not schedule task: {error}", type_="ERROR")
+        if task is None:
+            if inspect.iscoroutine(coro):
+                coro.close()
+            print(
+                f"{LOG_PREFIX} Nighty has no running async loop yet. "
+                "Wait for Nighty to connect, then reload the script.",
+                type_="ERROR",
+            )
+            return None
+        runtime_state["tasks"].add(task)
+        if hasattr(task, "add_done_callback"):
+            task.add_done_callback(lambda done: runtime_state["tasks"].discard(done))
+        return task
+
+    # Retire gateway sessions left by the previous load. A reload is not an
+    # instruction to disconnect, but the old websockets must be released; the
+    # fresh load reconnects every enabled account below.
+    async def retire_previous_session(previous_session):
+        try:
+            previous_session._closing = True
+            for task_name in ("heartbeat_task", "listener_task", "reconnect_task", "watchdog_task"):
+                task = getattr(previous_session, task_name, None)
+                if task and hasattr(task, "done") and not task.done():
+                    task.cancel()
+            previous_ws = getattr(previous_session, "ws", None)
+            if previous_ws and not previous_ws.closed:
+                await previous_ws.close()
+            previous_http = getattr(previous_session, "http_session", None)
+            if previous_http and not previous_http.closed:
+                await previous_http.close()
+        except Exception as error:
+            print(f"{LOG_PREFIX} Could not retire an old session: {error}", type_="ERROR")
+
+    for previous_session in previous_sessions:
+        try:
+            safe_create_task(retire_previous_session(previous_session))
+        except Exception as error:
+            print(f"{LOG_PREFIX} Could not close a stale session: {error}", type_="ERROR")
+
+    # ==================== PLATFORMS ====================
+    # IDENTIFY property overrides per spoofed platform (from PlatformSpoofer).
+    PLATFORM_PROPERTIES = {
+        "android": {"browser": "Discord Android"},
+        "ios": {"browser": "Discord iOS"},
+        "desktop": {"browser": "Discord Client"},
+        "web": {"browser": "Discord Web"},
+        "xbox": {"browser": "Discord Embedded"},
+        "playstation": {"browser": "Discord Embedded"},
+        "vr": {"os": "android", "browser": "Discord VR", "device": "Discord VR"},
+    }
+    PLATFORM_ORDER = ["android", "ios", "desktop", "web", "xbox", "playstation", "vr"]
+    PLATFORM_LABELS = {
+        "android": "Android",
+        "ios": "iOS",
+        "desktop": "Desktop",
+        "web": "Web",
+        "xbox": "Xbox",
+        "playstation": "PlayStation",
+        "vr": "VR",
+    }
+    STATUS_ORDER = ["online", "idle", "dnd"]
+    STATUS_LABELS = {"online": "Online", "idle": "Idle", "dnd": "DND"}
+    STATUS_COLORS = {"online": "#23a55a", "idle": "#f0b232", "dnd": "#f23f43"}
+
+    def build_identify_properties(platform):
+        """Merge the platform override over a minimal, realistic base."""
+        base = {"os": "Windows", "browser": "Discord Client", "device": ""}
+        override = PLATFORM_PROPERTIES.get(platform, PLATFORM_PROPERTIES["desktop"])
+        return {**base, **override}
+
+    def avatar_url_for(user_id, avatar_hash):
+        """CDN avatar URL (gif for animated), or the embed fallback by index."""
+        user_id = str(user_id or "")
+        avatar_hash = str(avatar_hash or "")
+        if user_id and avatar_hash:
+            extension = "gif" if avatar_hash.startswith("a_") else "png"
+            return f"https://cdn.discordapp.com/avatars/{user_id}/{avatar_hash}.{extension}?size=64"
+        if user_id:
+            try:
+                index = (int(user_id) >> 22) % 6
+            except (TypeError, ValueError):
+                index = 0
+            return f"https://cdn.discordapp.com/embed/avatars/{index}.png"
+        return "https://cdn.discordapp.com/embed/avatars/0.png"
+
+    # ==================== DATA PERSISTENCE ====================
+    TOKENS_PATH = Path(getScriptsPath()) / "json" / "tokenutils_tokens.json"
+    TOKENS_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    file_lock = getattr(bot, "_token_utils_file_lock", None)
+    if file_lock is None:
+        file_lock = threading.RLock()
+        bot._token_utils_file_lock = file_lock
+
+    def backup_broken_file(path):
+        """Preserve an unreadable JSON file once per script generation."""
+        path_key = str(path)
+        if path_key in runtime_state["backed_up_files"] or not path.exists():
+            return None
+        runtime_state["backed_up_files"].add(path_key)
+        try:
+            import shutil
+            timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup_path = path.with_name(f"{path.name}.corrupt-{timestamp}.backup")
+            shutil.copy2(path, backup_path)
+            return backup_path
+        except Exception as error:
+            print(f"{LOG_PREFIX} Could not back up broken file {path.name}: {error}", type_="ERROR")
+            return None
+
+    def load_tokens():
+        """Thread-safe read. Returns {'tokens': [...]}; backs up broken files."""
+        with file_lock:
+            try:
+                if TOKENS_PATH.exists():
+                    with open(TOKENS_PATH, "r", encoding="utf-8") as handle:
+                        data = json.load(handle)
+                    if not isinstance(data, dict) or not isinstance(data.get("tokens", []), list):
+                        raise ValueError("Token data must contain a tokens list")
+                    data["tokens"] = [item for item in data.get("tokens", []) if isinstance(item, dict)]
+                    return data
+                return {"tokens": []}
+            except Exception as error:
+                print(f"{LOG_PREFIX} Error loading tokens: {error}", type_="ERROR")
+                backup_broken_file(TOKENS_PATH)
+                return {"tokens": []}
+
+    def save_tokens(data):
+        """Thread-safe atomic write. Never logs raw tokens."""
+        with file_lock:
+            tmp = None
+            try:
+                tmp = TOKENS_PATH.with_name(f"{TOKENS_PATH.name}.{uuid.uuid4().hex}.tmp")
+                with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+                    json.dump(data, handle, indent=4, ensure_ascii=False)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                last_error = None
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp, TOKENS_PATH)
+                        return True
+                    except PermissionError as error:
+                        last_error = error
+                        time.sleep(0.08 * (attempt + 1))
+                # Antivirus or sync tools can block replace while allowing writes.
+                with open(TOKENS_PATH, "w", encoding="utf-8", newline="\n") as handle:
+                    json.dump(data, handle, indent=4, ensure_ascii=False)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                if last_error:
+                    print(f"{LOG_PREFIX} Saved tokens after a replace retry.", type_="INFO")
+                return True
+            except Exception as error:
+                print(
+                    f"{LOG_PREFIX} Error saving tokens: {error}. "
+                    "Close any editor or sync tool using the JSON file, then try again.",
+                    type_="ERROR",
+                )
+                return False
+            finally:
+                if tmp and tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+
+    def find_token(data, token_id):
+        token_id = str(token_id or "")
+        for item in data.get("tokens", []):
+            if str(item.get("id") or "") == token_id:
+                return item
+        return None
+
+    def update_saved_token(token_id, **changes):
+        """Update one saved account in place without exposing its token."""
+        token_id = str(token_id or "")
+        if not token_id:
+            return False
+        with file_lock:
+            data = load_tokens()
+            item = find_token(data, token_id)
+            if item is None:
+                return False
+            item.update(changes)
+            return save_tokens(data)
+
+    def build_record(token, verified):
+        """Build a fresh token record from verify_token() output."""
+        user_id = str(verified.get("user_id") or "")
+        username = str(verified.get("username") or "user")
+        global_name = str(verified.get("global_name") or "") or username
+        avatar_hash = verified.get("avatar")
+        return {
+            "id": uuid.uuid4().hex,
+            "token": str(token),
+            "name": global_name,
+            "valid": True,
+            "enabled": True,
+            "status": "online",
+            "platform": "desktop",
+            "user_id": user_id,
+            "username": username,
+            "display_name": global_name,
+            "avatar_url": avatar_url_for(user_id, avatar_hash),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    # ==================== TOKEN VERIFICATION ====================
+    async def verify_token(token):
+        """GET /users/@me with the token. Returns a verification result dict."""
+        token = str(token or "").strip()
+        if not token:
+            return {"ok": False, "reason": "invalid"}
+        timeout = aiohttp.ClientTimeout(total=15)
+        headers = {"Authorization": token}
+        url = "https://discord.com/api/v10/users/@me"
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, headers=headers) as response:
+                    if response.status == 200:
+                        try:
+                            payload = await response.json(content_type=None)
+                        except Exception:
+                            payload = {}
+                        payload = payload if isinstance(payload, dict) else {}
+                        return {
+                            "ok": True,
+                            "user_id": str(payload.get("id") or ""),
+                            "username": payload.get("username") or "",
+                            "global_name": payload.get("global_name") or "",
+                            "avatar": payload.get("avatar"),
+                        }
+                    if response.status == 401:
+                        return {"ok": False, "reason": "invalid"}
+                    if response.status == 429:
+                        return {"ok": False, "reason": "ratelimited", "status": response.status}
+                    return {"ok": False, "reason": "rejected", "status": response.status}
+        except asyncio.TimeoutError:
+            return {"ok": False, "reason": "network"}
+        except (aiohttp.ClientError, OSError):
+            return {"ok": False, "reason": "network"}
+
+    # ==================== CUI INTEGRATION CORE ====================
+    # Copied from VC Manager's CUI layer and namespaced for Token Utils so it
+    # never collides with another script's CUI runtime: window.ntuCUIData, the
+    # "NTU::" placeholder prefix, and the "token_utils_cui_cb" bridge callback.
+    class CUI:
+        registry = {}
+        instances = {}
+        state = {}
+
+    def cui_new(type, name=None):
+        def decorator(cls):
+            e_name = name or cls.__name__
+            init_params = getattr(cls, "_init_params", None)
+            if init_params is None:
+                try:
+                    init_params = list(inspect.signature(cls.__init__).parameters.keys())
+                except Exception:
+                    init_params = []
+
+            CUI.registry[e_name] = {"class": cls, "type": type, "init_params": init_params}
+
+            if type == "callable":
+                def c_method(self, **kwargs):
+                    ins_id = f"ntucb_{e_name}_{id(self)}_{id(kwargs)}"
+                    CUI.instances[ins_id] = {"kwargs": kwargs, "type": "callable"}
+                    valid_params = CUI.registry[e_name]["init_params"]
+                    filtered_kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
+                    cb_names = [k for k, v in filtered_kwargs.items() if callable(v)]
+                    props = {k: v for k, v in filtered_kwargs.items() if not callable(v)}
+                    props["hook_id"] = ins_id
+
+                    t_ins_kwargs = {k: None for k in valid_params if k != "self"}
+                    t_ins = cls(**t_ins_kwargs)
+                    html_template = t_ins.html
+                    create_js = t_ins.create_js() if hasattr(t_ins, "create_js") and callable(t_ins.create_js) else None
+                    remove_js = t_ins.remove_js() if hasattr(t_ins, "remove_js") and callable(t_ins.remove_js) else None
+                    allow_outside_click = kwargs.get("allow_outside_click", True)
+
+                    payload = {
+                        "hookId": ins_id,
+                        "html": html_template,
+                        "props": props,
+                        "callbacks": cb_names,
+                        "create_js": create_js,
+                        "remove_js": remove_js,
+                        "allowOutsideClick": allow_outside_click,
+                    }
+                    p_json = json.dumps(payload)
+                    evaluate_js(f"window.ntuCUIData.renderCallable({json.dumps(p_json)})")
+
+                setattr(Tab, e_name.lower(), c_method)
+                return cls
+
+            elif type == "element":
+                class CUIElementAtts:
+                    def __init__(self, **kwargs):
+                        self._hook_id = f"ntuel_{e_name}_{id(self)}"
+                        CUI.instances[self._hook_id] = {"kwargs": kwargs, "type": "element"}
+                        if self._hook_id in CUI.state:
+                            kwargs["value"] = CUI.state[self._hook_id].get("value")
+                        if "value" in kwargs:
+                            if self._hook_id not in CUI.state:
+                                CUI.state[self._hook_id] = {}
+                            CUI.state[self._hook_id]["value"] = kwargs.get("value")
+
+                CUIElementAtts.__name__ = e_name
+                setattr(UI, e_name, CUIElementAtts)
+                return CUIElementAtts
+        return decorator
+
+    JS_CUI = """
+    (function() {
+        const PREFIX = 'NTU::';
+        const cui = window.ntuCUIData = window.ntuCUIData || {};
+        cui.templates = cui.templates || {};
+        cui.version = 'token-utils-cui-v1';
+
+        const removeElement = function(element) {
+            if (!element) return;
+            if (typeof element.remove === 'function') element.remove();
+            else if (element.parentNode) element.parentNode.removeChild(element);
+        };
+
+        const processTemplate = function(template, props) {
+            let result = template || '';
+            Object.keys(props || {}).forEach(function(key) {
+                let value = props[key];
+                if (typeof value !== 'string' && typeof value !== 'number') {
+                    value = JSON.stringify(value);
+                }
+                result = result.replace(
+                    new RegExp('\\\\$\\\\{data\\\\.' + key + '\\\\}', 'g'),
+                    value == null ? '' : String(value)
+                );
+            });
+            return result;
+        };
+
+        cui.invokeCallback = async function(hookId, callbackName, value) {
+            for (let attempt = 0; attempt < 20; attempt += 1) {
+                const bridge = window.pywebview && window.pywebview.api;
+                if (bridge && typeof bridge.customCallback === 'function') {
+                    try {
+                        return await bridge.customCallback('token_utils_cui_cb', hookId, callbackName, value);
+                    } catch (error) {
+                        throw error;
+                    }
+                }
+                await new Promise(function(resolve) { setTimeout(resolve, 100); });
+            }
+            throw new Error('Nighty callback bridge is not ready');
+        };
+
+        const callbackHandler = function(hookId, callbackName) {
+            return `(async (element) => {
+                try {
+                    await window.ntuCUIData.invokeCallback('${hookId}', '${callbackName}', element ? element.value : null);
+                } catch (error) {
+                    console.error('Token Utils callback failed:', error);
+                }
+            })(this)`;
+        };
+
+        cui.renderCallable = function(payloadJSON) {
+            let payload;
+            try {
+                payload = JSON.parse(payloadJSON);
+            } catch (error) {
+                console.error('Token Utils callable payload is invalid:', error);
+                return;
+            }
+            if (!document.body) {
+                setTimeout(function() { cui.renderCallable(payloadJSON); }, 50);
+                return;
+            }
+
+            let finalHTML = processTemplate(payload.html, payload.props);
+            if (payload.create_js) payload.create_js = processTemplate(payload.create_js, payload.props);
+            if (payload.remove_js) payload.remove_js = processTemplate(payload.remove_js, payload.props);
+
+            (payload.callbacks || []).forEach(function(callbackName) {
+                const removeLogic = payload.remove_js
+                    ? `const el = document.getElementById('${payload.hookId}'); if (el) { ${payload.remove_js.replace(/element/g, 'el')}; setTimeout(() => { if (el.remove) el.remove(); else if (el.parentNode) el.parentNode.removeChild(el); }, 200); }`
+                    : `const el = document.getElementById('${payload.hookId}'); if (el) { if (el.remove) el.remove(); else if (el.parentNode) el.parentNode.removeChild(el); }`;
+                const handler = callbackHandler(payload.hookId, callbackName).replace('})(this)', `    ${removeLogic}\n})(this)`);
+                finalHTML = finalHTML.replace(
+                    new RegExp('\\\\$\\\\{' + callbackName + '\\\\}', 'g'),
+                    handler
+                );
+            });
+
+            const tempDiv = document.createElement('div');
+            tempDiv.innerHTML = finalHTML;
+            const userRootElement = tempDiv.firstElementChild;
+            const wrapper = document.createElement('div');
+            wrapper.id = payload.hookId;
+
+            if (userRootElement) {
+                wrapper.style.cssText = userRootElement.style.cssText;
+                wrapper.innerHTML = userRootElement.innerHTML;
+            } else {
+                wrapper.innerHTML = finalHTML;
+            }
+
+            const oldWrapper = document.getElementById(payload.hookId);
+            if (oldWrapper) removeElement(oldWrapper);
+            const targetContainer =
+                document.querySelector('div[data-radix-scroll-area-viewport]') ||
+                document.querySelector('div.w-full.overflow-auto._scrollbar_1gzhj_1') ||
+                document.body;
+            targetContainer.appendChild(wrapper);
+
+            if (payload.create_js) {
+                try {
+                    new Function('element', payload.create_js)(wrapper);
+                } catch (error) {
+                    console.error('Token Utils create hook failed:', error);
+                }
+            }
+
+            if (payload.allowOutsideClick) {
+                let pressed = false;
+                wrapper.addEventListener('mousedown', function(event) {
+                    pressed = event.target === wrapper;
+                });
+                wrapper.addEventListener('mouseup', function(event) {
+                    if (event.target !== wrapper || !pressed) {
+                        pressed = false;
+                        return;
+                    }
+                    try {
+                        if (payload.remove_js) new Function('element', payload.remove_js)(wrapper);
+                    } catch (error) {
+                        console.error('Token Utils remove hook failed:', error);
+                    }
+                    setTimeout(function() { removeElement(wrapper); }, payload.remove_js ? 200 : 0);
+                    pressed = false;
+                });
+            }
+        };
+
+        const normalisePlaceholderText = function(value) {
+            return String(value || '')
+                .replace(/^[​-‍⁠﻿]+/, '')
+                .trim();
+        };
+
+        cui.findPlaceholders = function(root) {
+            const firstRoot = root && root.nodeType ? root : document;
+            const searchRoots = [];
+            const rootSeen = typeof Set === 'function' ? new Set() : null;
+            const found = [];
+            const seen = typeof Set === 'function' ? new Set() : null;
+
+            const addRoot = function(candidate) {
+                if (!candidate || !candidate.nodeType) return;
+                if (rootSeen && rootSeen.has(candidate)) return;
+                if (rootSeen) rootSeen.add(candidate);
+                searchRoots.push(candidate);
+            };
+
+            addRoot(firstRoot);
+            for (let rootIndex = 0; rootIndex < searchRoots.length; rootIndex += 1) {
+                const searchRoot = searchRoots[rootIndex];
+                const descendants = searchRoot.querySelectorAll ? searchRoot.querySelectorAll('*') : [];
+                Array.prototype.forEach.call(descendants, function(element) {
+                    if (element.shadowRoot) addRoot(element.shadowRoot);
+                    if (String(element.tagName || '').toLowerCase() === 'iframe') {
+                        try {
+                            addRoot(element.contentDocument);
+                        } catch (error) {
+                            // Cross-origin frames cannot contain Nighty's tab UI.
+                        }
+                    }
+                });
+            }
+
+            searchRoots.forEach(function(searchRoot) {
+                const ownerDocument = searchRoot.ownerDocument || searchRoot;
+                if (!ownerDocument.createTreeWalker || typeof NodeFilter === 'undefined') {
+                    const candidates = searchRoot.querySelectorAll ? searchRoot.querySelectorAll('p, span, div') : [];
+                    Array.prototype.forEach.call(candidates, function(element) {
+                        if (normalisePlaceholderText(element.textContent).indexOf(PREFIX) !== 0) return;
+                        if (!seen || !seen.has(element)) {
+                            if (seen) seen.add(element);
+                            found.push(element);
+                        }
+                    });
+                    return;
+                }
+
+                const walker = ownerDocument.createTreeWalker(
+                    searchRoot,
+                    NodeFilter.SHOW_TEXT,
+                    {
+                        acceptNode: function(node) {
+                            return normalisePlaceholderText(node.nodeValue).indexOf(PREFIX) === 0
+                                ? NodeFilter.FILTER_ACCEPT
+                                : NodeFilter.FILTER_REJECT;
+                        }
+                    }
+                );
+                let textNode = walker.nextNode();
+                while (textNode) {
+                    const element = textNode.parentElement;
+                    if (element && (!seen || !seen.has(element))) {
+                        if (seen) seen.add(element);
+                        found.push(element);
+                    }
+                    textNode = walker.nextNode();
+                }
+            });
+
+            if (found.length === 0) {
+                searchRoots.forEach(function(searchRoot) {
+                    const candidates = searchRoot.querySelectorAll
+                        ? searchRoot.querySelectorAll('p, span, div, pre, code')
+                        : [];
+                    Array.prototype.forEach.call(candidates, function(element) {
+                        if (normalisePlaceholderText(element.textContent).indexOf(PREFIX) !== 0) return;
+                        const childMatch = Array.prototype.some.call(
+                            element.children || [],
+                            function(child) {
+                                return normalisePlaceholderText(child.textContent).indexOf(PREFIX) === 0;
+                            }
+                        );
+                        if (childMatch || (seen && seen.has(element))) return;
+                        if (seen) seen.add(element);
+                        found.push(element);
+                    });
+                });
+            }
+            return found;
+        };
+
+        cui.injectPlaceholder = function(placeholder) {
+            const raw = normalisePlaceholderText(placeholder.textContent);
+            if (raw.indexOf(PREFIX) !== 0) return false;
+            let data;
+            try {
+                data = JSON.parse(raw.slice(PREFIX.length).trim());
+            } catch (error) {
+                if (!placeholder.dataset || placeholder.dataset.cuiParseLogged !== 'true') {
+                    console.error('Token Utils placeholder contains invalid JSON:', error, raw);
+                    if (placeholder.dataset) placeholder.dataset.cuiParseLogged = 'true';
+                }
+                return false;
+            }
+
+            const template = cui.templates[data.type];
+            if (!template) return false;
+            let finalHTML = processTemplate(template, data.props || {});
+            (data.callbacks || []).forEach(function(callbackName) {
+                finalHTML = finalHTML.replace(
+                    new RegExp('\\\\$\\\\{' + callbackName + '\\\\}', 'g'),
+                    callbackHandler(data.hook, callbackName)
+                );
+            });
+
+            const holder = document.createElement('div');
+            holder.innerHTML = finalHTML.trim();
+            const fragment = document.createDocumentFragment();
+            while (holder.firstChild) fragment.appendChild(holder.firstChild);
+            if (!placeholder.parentNode) return false;
+            placeholder.parentNode.replaceChild(fragment, placeholder);
+            return true;
+        };
+
+        cui.scanAndInject = function(root) {
+            if (cui.scanning) return;
+            cui.scanning = true;
+            try {
+                cui.findPlaceholders(root || document).forEach(function(placeholder) {
+                    try {
+                        cui.injectPlaceholder(placeholder);
+                    } catch (error) {
+                        console.error('Token Utils could not render a custom element:', error);
+                    }
+                });
+            } finally {
+                cui.scanning = false;
+            }
+        };
+
+        cui.scheduleScan = function(root) {
+            if (cui.scanScheduled) return;
+            cui.scanScheduled = true;
+            let finished = false;
+            const run = function() {
+                if (finished) return;
+                finished = true;
+                cui.scanScheduled = false;
+                cui.scanAndInject(root || document);
+            };
+            if (typeof window.requestAnimationFrame === 'function' && document.visibilityState !== 'hidden') {
+                window.requestAnimationFrame(run);
+                setTimeout(run, 160);
+            } else {
+                setTimeout(run, 0);
+            }
+        };
+
+        cui.updateTemplates = function(newTemplates) {
+            Object.assign(cui.templates, newTemplates || {});
+            cui.scheduleScan(document);
+        };
+
+        cui.installRecovery = function() {
+            const target = document.documentElement || document.body;
+            if (!target) {
+                setTimeout(cui.installRecovery, 50);
+                return;
+            }
+            if (cui.observer && typeof cui.observer.disconnect === 'function') cui.observer.disconnect();
+            if (typeof MutationObserver === 'function') {
+                cui.observer = new MutationObserver(function() { cui.scheduleScan(document); });
+                cui.observer.observe(target, { childList: true, subtree: true, characterData: true });
+            }
+            if (cui.recoveryTimer) clearInterval(cui.recoveryTimer);
+            cui.recoveryTimer = setInterval(function() { cui.scanAndInject(document); }, 1000);
+
+            if (cui.recoveryHandler) {
+                window.removeEventListener('load', cui.recoveryHandler);
+                window.removeEventListener('pageshow', cui.recoveryHandler);
+                window.removeEventListener('focus', cui.recoveryHandler);
+                window.removeEventListener('online', cui.recoveryHandler);
+                window.removeEventListener('popstate', cui.recoveryHandler);
+                window.removeEventListener('hashchange', cui.recoveryHandler);
+                window.removeEventListener('orientationchange', cui.recoveryHandler);
+                window.removeEventListener('resume', cui.recoveryHandler);
+                document.removeEventListener('visibilitychange', cui.recoveryHandler);
+                document.removeEventListener('webkitvisibilitychange', cui.recoveryHandler);
+                document.removeEventListener('readystatechange', cui.recoveryHandler);
+            }
+            cui.recoveryHandler = function() { cui.scheduleScan(document); };
+            window.addEventListener('load', cui.recoveryHandler);
+            window.addEventListener('pageshow', cui.recoveryHandler);
+            window.addEventListener('focus', cui.recoveryHandler);
+            window.addEventListener('online', cui.recoveryHandler);
+            window.addEventListener('popstate', cui.recoveryHandler);
+            window.addEventListener('hashchange', cui.recoveryHandler);
+            window.addEventListener('orientationchange', cui.recoveryHandler);
+            window.addEventListener('resume', cui.recoveryHandler);
+            document.addEventListener('visibilitychange', cui.recoveryHandler);
+            document.addEventListener('webkitvisibilitychange', cui.recoveryHandler);
+            document.addEventListener('readystatechange', cui.recoveryHandler);
+            cui.scheduleScan(document);
+        };
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', cui.installRecovery, { once: true });
+        } else {
+            cui.installRecovery();
+        }
+    })();
+    """
+
+    # ==================== NAMESPACED STYLES + HELPERS ====================
+    NTU_ACCENT = "#5865f2"
+    NTU_CSS = """
+    .ntu{width:100%;box-sizing:border-box;font-family:inherit;color:inherit;text-align:left;white-space:normal;line-height:1.35}
+    .ntu *{box-sizing:border-box}
+    .ntu-hero{position:relative;overflow:hidden;border-radius:16px;padding:18px;
+      background:radial-gradient(120% 160% at 0% 0%,rgba(88,101,242,.30) 0%,rgba(88,101,242,0) 55%),
+                 radial-gradient(120% 160% at 100% 100%,rgba(35,165,90,.16) 0%,rgba(35,165,90,0) 55%),rgba(255,255,255,.03);
+      border:1px solid rgba(255,255,255,.08)}
+    .ntu-hero:after{content:"";position:absolute;right:-60px;top:-60px;width:180px;height:180px;border-radius:50%;border:24px solid rgba(88,101,242,.08);pointer-events:none}
+    .ntu-hero-top{display:flex;align-items:center;gap:14px}
+    .ntu-logo{width:52px;height:52px;border-radius:14px;flex:none;overflow:hidden;display:grid;place-items:center;
+      background:linear-gradient(135deg,#5865f2,#23a55a);box-shadow:0 8px 24px rgba(88,101,242,.35)}
+    .ntu-logo img{width:100%;height:100%;object-fit:cover;display:block}
+    .ntu-title{font-size:20px;font-weight:800;letter-spacing:-.01em;line-height:1.1;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+    .ntu-ver{font-size:11px;font-weight:800;padding:2px 9px;border-radius:999px;background:rgba(88,101,242,.18);color:#c7cdff;border:1px solid rgba(88,101,242,.4)}
+    .ntu-by{font-size:12px;color:#94a3b8;margin-top:4px}
+    .ntu-by b{color:#e2e8ff;font-weight:700}
+    .ntu-by a{color:#c7cdff;text-decoration:none;border-bottom:1px solid rgba(199,205,255,.4)}
+    .ntu-by a:hover{color:#fff}
+    .ntu-hero-status{display:flex;align-items:center;gap:10px;margin-top:16px;flex-wrap:wrap}
+    .ntu-pill{display:inline-flex;align-items:center;gap:7px;padding:5px 12px;border-radius:999px;font-size:12px;font-weight:800;
+      color:#cbd5e1;background:rgba(148,163,184,.12);border:1px solid rgba(148,163,184,.28)}
+    .ntu-dot{width:8px;height:8px;border-radius:50%;background:currentColor}
+    .ntu-pill[data-state=running]{color:#4ade80;background:rgba(35,165,90,.12);border-color:rgba(35,165,90,.4)}
+    .ntu-pill[data-state=running] .ntu-dot{animation:ntupulse 1.6s infinite}
+    .ntu-pill[data-state=stopped]{color:#f87171;background:rgba(242,63,67,.12);border-color:rgba(242,63,67,.4)}
+    @keyframes ntupulse{0%{box-shadow:0 0 0 0 rgba(74,222,128,.55)}70%{box-shadow:0 0 0 8px rgba(74,222,128,0)}100%{box-shadow:0 0 0 0 rgba(74,222,128,0)}}
+    .ntu-sub{font-size:12px;color:#94a3b8}
+    .ntu-sec{display:flex;align-items:center;gap:12px}
+    .ntu-sec-bar{width:4px;align-self:stretch;min-height:34px;border-radius:4px;flex:none;background:linear-gradient(180deg,#5865f2,#23a55a)}
+    .ntu-sec-t{font-size:16px;font-weight:800;line-height:1.2}
+    .ntu-sec-s{font-size:12px;color:#94a3b8;margin-top:2px}
+    .ntu-acc{position:relative;width:100%}
+    .ntu-acc-top{position:absolute;top:-2px;right:0;display:inline-flex;align-items:center;gap:6px;z-index:5;
+      background:rgba(20,20,26,.7);padding:3px 7px;border-radius:9px;border:1px solid rgba(255,255,255,.1)}
+    .ntu-acc-counter{font-family:ui-monospace,Consolas,monospace;font-size:12px;min-width:38px;text-align:center}
+    .ntu-acc-nav{width:24px;height:26px;display:inline-flex;align-items:center;justify-content:center;border:1px solid rgba(255,255,255,.14);
+      background:rgba(255,255,255,.05);border-radius:7px;cursor:pointer;font-size:16px;line-height:1;color:inherit}
+    .ntu-acc-nav:disabled{opacity:.4;cursor:not-allowed}
+    .ntu-acc-head{display:grid;grid-template-columns:minmax(150px,1.5fr) 92px 104px minmax(300px,1.8fr) 46px;gap:10px;
+      padding:10px 12px;margin-top:34px;background:rgba(255,255,255,.06);border-radius:9px;font-size:11px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;color:#94a3b8}
+    .ntu-acc-rows{display:flex;flex-direction:column}
+    .ntu-acc-row{display:grid;grid-template-columns:minmax(150px,1.5fr) 92px 104px minmax(300px,1.8fr) 46px;gap:10px;align-items:center;
+      padding:12px;border-bottom:1px solid rgba(255,255,255,.06)}
+    .ntu-acc-row[data-off="1"]{opacity:.55}
+    .ntu-acc-id{display:flex;align-items:center;gap:10px;min-width:0}
+    .ntu-acc-av{width:34px;height:34px;border-radius:10px;object-fit:cover;flex:0 0 auto;background:rgba(255,255,255,.08)}
+    .ntu-acc-idtx{display:flex;flex-direction:column;min-width:0}
+    .ntu-acc-name{font-size:14px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .ntu-acc-user{font-size:11px;opacity:.6;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .ntu-tag{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap}
+    .ntu-tag .ntu-dot{width:7px;height:7px}
+    .ntu-plat{font-size:12px;font-weight:600;opacity:.85}
+    .ntu-ctrls{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+    .ntu-sel{height:32px;border:1px solid rgba(255,255,255,.14);background:rgba(10,12,20,.5);color:inherit;border-radius:8px;
+      padding:0 8px;font-size:12px;font-family:inherit;cursor:pointer;min-width:84px}
+    .ntu-sel:focus{outline:2px solid rgba(88,101,242,.6);outline-offset:1px}
+    .ntu-btn{height:32px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.06);color:inherit;border-radius:8px;
+      padding:0 11px;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap}
+    .ntu-btn:hover{background:rgba(255,255,255,.1)}
+    .ntu-btn-on{background:rgba(35,165,90,.22);border-color:rgba(35,165,90,.45)}
+    .ntu-btn-off{background:rgba(242,63,67,.16);border-color:rgba(242,63,67,.4)}
+    .ntu-btn-menu{width:38px;padding:0;display:inline-flex;align-items:center;justify-content:center;font-size:18px}
+    .ntu-acc-empty{padding:26px;text-align:center;font-size:13px;color:#94a3b8;border:1px dashed rgba(255,255,255,.12);border-radius:10px;margin-top:4px}
+    .ntu-ov{position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;padding:14px;
+      background:rgba(0,0,0,.72);backdrop-filter:blur(5px)}
+    .ntu-modal{width:min(430px,calc(100vw - 28px));max-height:calc(100vh - 36px);overflow:auto;padding:22px;background:#101214;
+      border:1px solid rgba(255,255,255,.13);border-radius:14px;box-shadow:0 24px 70px rgba(0,0,0,.55);color:#e5e7eb}
+    .ntu-modal h3{margin:0;font-size:18px;font-weight:800;letter-spacing:-.01em}
+    .ntu-modal-note{font-size:12px;color:#94a3b8;margin:8px 0 14px;line-height:1.45}
+    .ntu-modal input[type=password],.ntu-modal input[type=text],.ntu-modal textarea{width:100%;box-sizing:border-box;
+      padding:11px 12px;border:1px solid rgba(255,255,255,.18);border-radius:10px;background:rgba(8,12,20,.5);color:inherit;
+      font:inherit;font-size:14px;outline:none}
+    .ntu-modal textarea{resize:vertical;min-height:150px;line-height:1.4}
+    .ntu-modal input:focus,.ntu-modal textarea:focus{border-color:rgba(88,101,242,.8);box-shadow:0 0 0 3px rgba(88,101,242,.16)}
+    .ntu-modal-err{display:none;margin-top:9px;font-size:12px;color:#fca5a5}
+    .ntu-modal-prog{margin-top:10px;font-size:12px;color:#94a3b8;min-height:16px}
+    .ntu-modal-row{display:flex;gap:8px;justify-content:flex-end;margin-top:16px;flex-wrap:wrap}
+    .ntu-mbtn{padding:9px 14px;border-radius:9px;border:1px solid rgba(255,255,255,.14);background:transparent;color:#e5e7eb;font:inherit;font-weight:700;cursor:pointer}
+    .ntu-mbtn-primary{background:linear-gradient(135deg,#5865f2,#4752c4);border-color:transparent;color:#fff}
+    .ntu-mbtn-danger{color:#f23f43;border-color:rgba(242,63,67,.5)}
+    .ntu-mbtn:disabled{opacity:.6;cursor:wait}
+    .ntu-info-head{display:flex;align-items:center;gap:12px;margin:4px 0 14px}
+    .ntu-info-av{width:52px;height:52px;border-radius:14px;object-fit:cover;background:rgba(255,255,255,.08)}
+    .ntu-info-grid{display:flex;flex-direction:column;gap:9px;margin-bottom:6px}
+    .ntu-info-item{display:flex;justify-content:space-between;gap:12px;font-size:13px;padding:8px 10px;border-radius:8px;background:rgba(255,255,255,.035)}
+    .ntu-info-item span:first-child{color:#94a3b8}
+    .ntu-info-item span:last-child{font-weight:600;text-align:right;overflow-wrap:anywhere}
+    @media (max-width:900px){
+      .ntu-acc-head{display:none}
+      .ntu-acc-row{grid-template-columns:1fr 1fr;gap:10px 14px;margin-bottom:10px;border:1px solid rgba(255,255,255,.08);border-radius:12px}
+      .ntu-acc-id{grid-column:1 / -1}
+      .ntu-ctrls{grid-column:1 / -1}
+      .ntu-acc-menu-cell{grid-column:1 / -1}
+      .ntu-btn-menu{width:100%}
+    }
+    @media (max-width:480px){
+      .ntu-acc-row{grid-template-columns:1fr}
+      .ntu-sel{flex:1 1 calc(50% - 6px)}
+    }
+    """
+
+    NTU_HELPERS_JS = """
+    (function(){
+      var NS = window.ntuShell = window.ntuShell || {};
+      var css = __NTU_CSS__;
+      var st = document.getElementById('ntu-style');
+      if(!st){ st = document.createElement('style'); st.id='ntu-style'; (document.head||document.documentElement).appendChild(st); }
+      st.textContent = css;
+
+      function allK(k){ return document.querySelectorAll('[data-ntu-k="'+k+'"]'); }
+      function setText(k,v){ var e=allK(k); for(var i=0;i<e.length;i++){ if(e[i].textContent!==v) e[i].textContent=v; } }
+      function clearEl(el){ while(el && el.firstChild) el.removeChild(el.firstChild); }
+
+      // ---------- live values (hero + section) ----------
+      var U = window.ntuUI = window.ntuUI || {};
+      U.apply = function(){
+        var s = U.state; if(!s) return;
+        var pills = allK('pill');
+        for(var i=0;i<pills.length;i++) pills[i].setAttribute('data-state', s.pill || 'stopped');
+        setText('label', s.label || '');
+        setText('sub', s.sub || '');
+        setText('totals', s.totals || '');
+      };
+      U.update = function(s){ U.state = s; U.apply(); };
+
+      // ---------- accounts pager ----------
+      var A = window.ntuAccounts = window.ntuAccounts || { states:{} };
+      A.states = A.states || {};
+      A.pageSize = 8;
+      A.STATUS = [['online','Online'],['idle','Idle'],['dnd','DND']];
+      A.PLATFORMS = [['android','Android'],['ios','iOS'],['desktop','Desktop'],['web','Web'],['xbox','Xbox'],['playstation','PlayStation'],['vr','VR']];
+      A.COLORS = { online:'#23a55a', idle:'#f0b232', dnd:'#f23f43', offline:'#8a8f98' };
+
+      A.update = function(pagerId, rows){
+        var prev = A.states[pagerId] || { page:0 };
+        prev.rows = Array.isArray(rows) ? rows : [];
+        var totalPages = Math.max(1, Math.ceil(prev.rows.length / A.pageSize));
+        prev.page = Math.min(Math.max(0, prev.page||0), totalPages-1);
+        prev.sig = JSON.stringify(prev.rows) + '|' + prev.page;
+        A.states[pagerId] = prev;
+        A.render(pagerId);
+      };
+      A.move = function(pagerId, dir){
+        var s = A.states[pagerId]; if(!s) return;
+        var totalPages = Math.max(1, Math.ceil((s.rows||[]).length / A.pageSize));
+        s.page = Math.min(Math.max(0, (s.page||0)+dir), totalPages-1);
+        s.sig = JSON.stringify(s.rows) + '|' + s.page;
+        A.render(pagerId);
+      };
+      A.rowAction = function(pagerId, rowId, action, value){
+        var root = document.getElementById(pagerId); if(!root) return;
+        var proxy = root.querySelector('[data-ntu-action-proxy]'); if(!proxy) return;
+        var payload = JSON.stringify({ id:String(rowId||''), action:String(action||''), value: value==null?'':String(value) });
+        proxy.value = payload;
+        proxy.setAttribute('value', payload);
+        proxy.click();
+      };
+      A.mkSelect = function(pairs, selected, onchange){
+        var sel = document.createElement('select');
+        sel.className = 'ntu-sel';
+        pairs.forEach(function(p){
+          var o = document.createElement('option');
+          o.value = p[0]; o.textContent = p[1];
+          if(p[0] === selected) o.selected = true;
+          sel.appendChild(o);
+        });
+        sel.value = selected;
+        sel.addEventListener('change', onchange);
+        sel.addEventListener('click', function(e){ e.stopPropagation(); });
+        return sel;
+      };
+      A.render = function(pagerId){
+        var root = document.getElementById(pagerId); if(!root) return;
+        var state = A.states[pagerId] || { rows:[], page:0 };
+        var rows = Array.isArray(state.rows) ? state.rows : [];
+        var totalPages = Math.max(1, Math.ceil(rows.length / A.pageSize));
+        state.page = Math.min(Math.max(0, state.page||0), totalPages-1);
+        root.dataset.ntuSig = state.sig || '';
+
+        var counter = root.querySelector('[data-ntu-counter]');
+        var prev = root.querySelector('[data-ntu-prev]');
+        var next = root.querySelector('[data-ntu-next]');
+        var body = root.querySelector('[data-ntu-rows]');
+        if(!counter || !prev || !next || !body) return;
+        counter.textContent = (state.page+1) + ' / ' + totalPages;
+        prev.disabled = state.page === 0;
+        next.disabled = state.page >= totalPages-1;
+        clearEl(body);
+
+        if(rows.length === 0){
+          var empty = document.createElement('div');
+          empty.className = 'ntu-acc-empty';
+          empty.textContent = 'No accounts yet. Use "Add Token" or "Add Multiple" above.';
+          body.appendChild(empty);
+          return;
+        }
+
+        var pageRows = rows.slice(state.page*A.pageSize, (state.page+1)*A.pageSize);
+        pageRows.forEach(function(item){
+          var row = document.createElement('div');
+          row.className = 'ntu-acc-row';
+          var off = (!item.enabled || !item.online) ? '1' : '0';
+          row.setAttribute('data-off', off);
+
+          // identity
+          var ident = document.createElement('div');
+          ident.className = 'ntu-acc-id';
+          var av = document.createElement('img');
+          av.className = 'ntu-acc-av';
+          av.src = item.avatar_url || '';
+          av.alt = '';
+          av.referrerPolicy = 'no-referrer';
+          var idtx = document.createElement('div');
+          idtx.className = 'ntu-acc-idtx';
+          var nm = document.createElement('span');
+          nm.className = 'ntu-acc-name';
+          nm.textContent = item.display_name || 'Account';
+          var us = document.createElement('span');
+          us.className = 'ntu-acc-user';
+          us.textContent = item.username ? ('@'+item.username) : (item.valid===false ? 'invalid token' : '');
+          idtx.appendChild(nm); idtx.appendChild(us);
+          ident.appendChild(av); ident.appendChild(idtx);
+
+          // status tag
+          var tag = document.createElement('span');
+          tag.className = 'ntu-tag';
+          var isOnline = item.enabled && item.online;
+          var tagKey = isOnline ? (item.status||'online') : 'offline';
+          var color = A.COLORS[tagKey] || A.COLORS.offline;
+          tag.style.color = color;
+          tag.style.background = 'rgba(148,163,184,.12)';
+          var tdot = document.createElement('span');
+          tdot.className = 'ntu-dot';
+          tdot.style.background = color;
+          var tlabel = document.createElement('span');
+          if(item.valid === false) tlabel.textContent = 'Invalid';
+          else if(!item.enabled) tlabel.textContent = 'Disabled';
+          else if(isOnline) tlabel.textContent = ({online:'Online',idle:'Idle',dnd:'DND'})[item.status] || 'Online';
+          else tlabel.textContent = item.conn || 'Offline';
+          tag.appendChild(tdot); tag.appendChild(tlabel);
+
+          // platform label
+          var plat = document.createElement('div');
+          plat.className = 'ntu-plat';
+          plat.textContent = item.platform_label || 'Desktop';
+
+          // controls
+          var ctrls = document.createElement('div');
+          ctrls.className = 'ntu-ctrls';
+          var statusSel = A.mkSelect(A.STATUS, item.status || 'online', function(){
+            A.rowAction(pagerId, item.id, 'status', this.value);
+          });
+          var platSel = A.mkSelect(A.PLATFORMS, item.platform || 'desktop', function(){
+            A.rowAction(pagerId, item.id, 'platform', this.value);
+          });
+          var setBtn = document.createElement('button');
+          setBtn.type = 'button'; setBtn.className = 'ntu-btn'; setBtn.textContent = 'Set Status';
+          setBtn.addEventListener('click', function(e){ e.stopPropagation(); A.rowAction(pagerId, item.id, 'set-status', statusSel.value); });
+          var toggleBtn = document.createElement('button');
+          toggleBtn.type = 'button';
+          toggleBtn.className = 'ntu-btn ' + (item.enabled ? 'ntu-btn-on' : 'ntu-btn-off');
+          toggleBtn.textContent = item.enabled ? 'Disable' : 'Enable';
+          toggleBtn.disabled = (item.valid === false) && !item.enabled;
+          toggleBtn.addEventListener('click', function(e){ e.stopPropagation(); A.rowAction(pagerId, item.id, 'toggle', ''); });
+          ctrls.appendChild(statusSel); ctrls.appendChild(platSel); ctrls.appendChild(setBtn); ctrls.appendChild(toggleBtn);
+
+          // menu
+          var menuCell = document.createElement('div');
+          menuCell.className = 'ntu-acc-menu-cell';
+          var menuBtn = document.createElement('button');
+          menuBtn.type = 'button'; menuBtn.className = 'ntu-btn ntu-btn-menu'; menuBtn.title = 'Account details';
+          menuBtn.textContent = String.fromCharCode(8942);
+          menuBtn.addEventListener('click', function(e){ e.stopPropagation(); A.rowAction(pagerId, item.id, 'info', ''); });
+          menuCell.appendChild(menuBtn);
+
+          row.appendChild(ident); row.appendChild(tag); row.appendChild(plat); row.appendChild(ctrls); row.appendChild(menuCell);
+          body.appendChild(row);
+        });
+      };
+      A.ensure = function(){
+        Object.keys(A.states).forEach(function(pid){
+          var r = document.getElementById(pid);
+          if(r && r.dataset.ntuSig !== (A.states[pid].sig || '')) A.render(pid);
+        });
+      };
+
+      if(NS.timer) clearInterval(NS.timer);
+      NS.timer = setInterval(function(){ try { U.apply(); A.ensure(); } catch(e){} }, 1000);
+      try { U.apply(); A.ensure(); } catch(e){}
+    })();
+    """
+
+    def ntu_helpers_js():
+        return NTU_HELPERS_JS.replace("__NTU_CSS__", json.dumps(NTU_CSS))
+
+    def get_cui_templates():
+        templates = {}
+        for name, definition in CUI.registry.items():
+            if definition["type"] != "element":
+                continue
+            valid_params = definition["init_params"]
+            empty_kwargs = {param: None for param in valid_params if param != "self"}
+            try:
+                templates[name] = definition["class"](**empty_kwargs).html
+            except Exception as error:
+                print(f"{LOG_PREFIX} Could not build template for {name}: {error}", type_="ERROR")
+        return templates
+
+    def build_cui_bootstrap_js(include_helpers=False):
+        """One ordered payload so slower browsers cannot miss CUI templates."""
+        scripts = [
+            "(function(){if(!window.ntuCUIData||"
+            "window.ntuCUIData.version!=='token-utils-cui-v1'){"
+            + JS_CUI
+            + "}else{window.ntuCUIData.installRecovery();}})();"
+        ]
+        templates = get_cui_templates()
+        if templates:
+            scripts.append("window.ntuCUIData.updateTemplates(" + json.dumps(templates) + ");")
+        if include_helpers:
+            scripts.append(ntu_helpers_js())
+        scripts.append("""
+            (function() {
+                function restoreNTU() {
+                    if (!window.ntuCUIData) return;
+                    try {
+                        window.ntuCUIData.installRecovery();
+                        window.ntuCUIData.scanAndInject(document);
+                    } catch (error) {
+                        console.error('Token Utils CUI recovery failed:', error);
+                    }
+                }
+                restoreNTU();
+                [50, 150, 400, 1000, 2500, 5000].forEach(function(delay) { setTimeout(restoreNTU, delay); });
+                if (!window.__ntuCUIRecoveryEvents) {
+                    window.__ntuCUIRecoveryEvents = true;
+                    window.addEventListener('load', restoreNTU);
+                    window.addEventListener('pageshow', restoreNTU);
+                    window.addEventListener('online', restoreNTU);
+                    document.addEventListener('visibilitychange', restoreNTU);
+                }
+            })();
+        """)
+        return "\n".join(scripts)
+
+    def token_utils_cui_cb(hook_id, func_name, value):
+        """Bridge target for CUI element callbacks (e.g. the pager's on_action)."""
+        ins_data = CUI.instances.get(hook_id)
+        if not ins_data:
+            return None
+        try:
+            cb_func = ins_data["kwargs"].get(func_name)
+            if not cb_func:
+                return None
+            if value is None:
+                try:
+                    return cb_func()
+                except TypeError as error:
+                    if any(phrase in str(error) for phrase in ["missing", "required", "positional", "takes exactly", "takes from"]):
+                        return cb_func(None)
+                    raise
+            try:
+                return cb_func(str(value))
+            except TypeError as error:
+                if any(phrase in str(error) for phrase in ["takes 0", "takes no", "0 positional", "takes exactly 0"]):
+                    return cb_func()
+                raise
+        except Exception as error:
+            print(f"{LOG_PREFIX} CUI callback '{func_name}' failed: {error}", type_="ERROR")
+            return None
+
+    def patch_ui_class(cls):
+        """Intercept create_ui_element for our CUI elements; leave others alone.
+        Captures the pre-patch method once so our own reloads never stack."""
+        if not getattr(cls, "_ntu_cuie_patched", False):
+            cls._ntu_prev_cuie = cls.create_ui_element
+            cls._ntu_cuie_patched = True
+
+        def p_cuie(self, e_type, **kwargs):
+            prev = cls._ntu_prev_cuie
+            if hasattr(e_type, "__name__") and CUI.registry.get(e_type.__name__, {}).get("type") == "element":
+                instance = e_type(**kwargs)
+                ins_data = CUI.instances[instance._hook_id]
+                template_props = CUI.registry[e_type.__name__]["init_params"]
+                ins_kwargs = ins_data["kwargs"]
+                filtered_props = {k: v for k, v in ins_kwargs.items() if k in template_props and not callable(v)}
+                cb_names = [k for k, v in ins_kwargs.items() if k in template_props and callable(v)]
+                payload = {
+                    "type": e_type.__name__,
+                    "hook": instance._hook_id,
+                    "props": filtered_props,
+                    "callbacks": cb_names,
+                }
+                dc_content = "NTU::" + json.dumps(payload)
+                return prev(self, UI.Text, content=dc_content)
+            return prev(self, e_type, **kwargs)
+
+        cls.create_ui_element = p_cuie
+
+    try:
+        patch_ui_class(Group)
+        patch_ui_class(Card)
+    except NameError as error:
+        print(f"{LOG_PREFIX} UI layout classes unavailable: {error}", type_="ERROR")
+
+    if not getattr(Tab, "_ntu_render_patched", False):
+        Tab._ntu_prev_render = Tab.render
+        Tab._ntu_render_patched = True
+
+    def ntu_render(self):
+        Tab._ntu_prev_render(self)
+        try:
+            callback_store.register(token_utils_cui_cb)
+        except Exception as error:
+            print(f"{LOG_PREFIX} Could not register CUI callback: {error}", type_="ERROR")
+        evaluate_js(build_cui_bootstrap_js(include_helpers=True))
+
+    Tab.render = ntu_render
+
+    # Forward-declared; assigned once the UI exists. reeval repaints a page that
+    # reconnected and lost its browser-side runtime.
+    ui_state = {"push_live": None, "push_rows": None}
+
+    def reeval():
+        try:
+            evaluate_js(build_cui_bootstrap_js(include_helpers=True))
+            if callable(ui_state["push_live"]):
+                ui_state["push_live"]()
+            if callable(ui_state["push_rows"]):
+                ui_state["push_rows"]()
+        except Exception as error:
+            print(f"{LOG_PREFIX} Could not restore the custom UI after reload: {error}", type_="ERROR")
+
+    # A page refresh wipes the browser runtime. One trampoline is registered for
+    # the life of the process and always calls the newest script load.
+    bot._ntu_ui_reconnect = reeval
+    try:
+        if not getattr(bot, "_ntu_ui_connect_registered", False):
+            def ntu_ui_connect_trampoline(*args, **kwargs):
+                handler = getattr(bot, "_ntu_ui_reconnect", None)
+                if handler:
+                    handler()
+            socketio.on("connect")(ntu_ui_connect_trampoline)
+            bot._ntu_ui_connect_registered = True
+    except NameError:
+        pass
+    except Exception as error:
+        print(f"{LOG_PREFIX} Could not register UI reconnect hook: {error}", type_="ERROR")
+
+    # ==================== CUI DISPLAY ELEMENTS ====================
+    @cui_new(type="element")
+    class Hero:
+        _init_params = ["self", "version"]
+
+        def __init__(self, version="0.0.1"):
+            self.html = """
+                <div class="ntu ntu-hero">
+                    <div class="ntu-hero-top">
+                        <div class="ntu-logo"><img src="https://i.imgur.com/KyufvdV.png" alt="Token Utils" referrerpolicy="no-referrer"></div>
+                        <div>
+                            <div class="ntu-title">Token Utils <span class="ntu-ver">V${data.version}</span></div>
+                            <div class="ntu-by">by <b><a href="https://github.com/xmimiez" target="_blank" rel="noopener noreferrer">Mime</a></b></div>
+                        </div>
+                    </div>
+                    <div class="ntu-hero-status">
+                        <span class="ntu-sub" data-ntu-k="sub">Loading accounts...</span>
+                    </div>
+                </div>
+            """
+
+    @cui_new(type="element")
+    class Section:
+        _init_params = ["self", "title", "subtitle", "subkey"]
+
+        def __init__(self, title="Section", subtitle="", subkey=""):
+            self.html = """
+                <div class="ntu ntu-sec">
+                    <div class="ntu-sec-bar"></div>
+                    <div>
+                        <div class="ntu-sec-t">${data.title}</div>
+                        <div class="ntu-sec-s" data-ntu-k="${data.subkey}">${data.subtitle}</div>
+                    </div>
+                </div>
+            """
+
+    @cui_new(type="element")
+    class AccountsPager:
+        _init_params = ["self", "pager_id", "on_action"]
+
+        def __init__(self, pager_id=None, on_action=None):
+            self.funcs = [on_action]
+            self.html = """
+                <div id="${data.pager_id}" class="ntu ntu-acc">
+                    <div class="ntu-acc-top">
+                        <span class="ntu-acc-counter" data-ntu-counter>1 / 1</span>
+                        <button type="button" class="ntu-acc-nav" data-ntu-prev onclick="window.ntuAccounts.move('${data.pager_id}', -1)">&lsaquo;</button>
+                        <button type="button" class="ntu-acc-nav" data-ntu-next onclick="window.ntuAccounts.move('${data.pager_id}', 1)">&rsaquo;</button>
+                    </div>
+                    <button type="button" data-ntu-action-proxy onclick="${on_action}" style="display:none;"></button>
+                    <div class="ntu-acc-head">
+                        <span>Account</span><span>Status</span><span>Platform</span><span>Controls</span><span>&#8942;</span>
+                    </div>
+                    <div class="ntu-acc-rows" data-ntu-rows></div>
+                </div>
+            """
+
+    # ==================== CUI CALLABLE POPUPS ====================
+    _POPUP_CB_JS = (
+        "var cb=function(){var a=[].slice.call(arguments);try{var b=window.pywebview&&window.pywebview.api;"
+        "if(b&&b.customCallback)return b.customCallback.apply(b,a);}catch(e){}};"
+    )
+
+    @cui_new(type="callable", name="TokenInputModal")
+    class TokenInputModal:
+        _init_params = ["self", "popup_id"]
+
+        def __init__(self, popup_id=None):
+            self.html = """
+                <div style="position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;padding:14px;background:rgba(0,0,0,.72);backdrop-filter:blur(5px);">
+                    <div class="ntu-modal">
+                        <h3>Add Token</h3>
+                        <div class="ntu-modal-note">Paste one Discord user token. It is verified before it is saved and the account comes online.</div>
+                        <input data-ntu-token-input type="password" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Paste Discord token..." />
+                        <div class="ntu-modal-err" data-ntu-err></div>
+                        <div class="ntu-modal-row">
+                            <button type="button" class="ntu-mbtn" data-ntu-close>Cancel</button>
+                            <button type="button" class="ntu-mbtn ntu-mbtn-primary" data-ntu-add>Add</button>
+                        </div>
+                    </div>
+                </div>
+            """
+
+        def create_js(self):
+            return _POPUP_CB_JS + """
+                element.setAttribute('data-ntu-popup', '${data.popup_id}');
+                var input = element.querySelector('[data-ntu-token-input]');
+                var addBtn = element.querySelector('[data-ntu-add]');
+                var errEl = element.querySelector('[data-ntu-err]');
+                var closed = false;
+                var onKey = function(e){ if(e.key === 'Escape') doClose(); };
+                function doClose(){ if(closed) return; closed = true; document.removeEventListener('keydown', onKey); if(element.remove) element.remove(); }
+                element.querySelectorAll('[data-ntu-close]').forEach(function(b){ b.addEventListener('click', doClose); });
+                document.addEventListener('keydown', onKey);
+                function submit(){
+                    var val = (input.value || '').trim().replace(/^["']|["']$/g, '');
+                    if(val.length < 30){ errEl.textContent = 'That does not look like a Discord token.'; errEl.style.display = 'block'; return; }
+                    errEl.style.display = 'none';
+                    addBtn.disabled = true; addBtn.textContent = 'Verifying...';
+                    cb('token_utils_add_token', '${data.popup_id}', val);
+                }
+                addBtn.addEventListener('click', submit);
+                input.addEventListener('keydown', function(e){ if(e.key === 'Enter'){ e.preventDefault(); submit(); } });
+                setTimeout(function(){ try { input.focus(); } catch(e){} }, 60);
+            """
+
+        def remove_js(self):
+            return "element.style.opacity = '0';"
+
+    @cui_new(type="callable", name="MultiTokenModal")
+    class MultiTokenModal:
+        _init_params = ["self", "popup_id"]
+
+        def __init__(self, popup_id=None):
+            self.html = """
+                <div style="position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;padding:14px;background:rgba(0,0,0,.72);backdrop-filter:blur(5px);">
+                    <div class="ntu-modal">
+                        <h3>Add Multiple</h3>
+                        <div class="ntu-modal-note">Paste one token per line (separate tokens with new lines). Duplicates and invalid tokens are skipped.</div>
+                        <textarea data-ntu-multi rows="8" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="token-one&#10;token-two&#10;token-three"></textarea>
+                        <div class="ntu-modal-err" data-ntu-err></div>
+                        <div class="ntu-modal-prog" data-ntu-progress></div>
+                        <div class="ntu-modal-row">
+                            <button type="button" class="ntu-mbtn" data-ntu-close>Cancel</button>
+                            <button type="button" class="ntu-mbtn ntu-mbtn-primary" data-ntu-add>Add</button>
+                        </div>
+                    </div>
+                </div>
+            """
+
+        def create_js(self):
+            return _POPUP_CB_JS + """
+                element.setAttribute('data-ntu-popup', '${data.popup_id}');
+                var area = element.querySelector('[data-ntu-multi]');
+                var addBtn = element.querySelector('[data-ntu-add]');
+                var errEl = element.querySelector('[data-ntu-err]');
+                var closed = false;
+                var onKey = function(e){ if(e.key === 'Escape') doClose(); };
+                function doClose(){ if(closed) return; closed = true; document.removeEventListener('keydown', onKey); if(element.remove) element.remove(); }
+                element.querySelectorAll('[data-ntu-close]').forEach(function(b){ b.addEventListener('click', doClose); });
+                document.addEventListener('keydown', onKey);
+                addBtn.addEventListener('click', function(){
+                    var val = area.value || '';
+                    if(!val.trim()){ errEl.textContent = 'Paste at least one token.'; errEl.style.display = 'block'; return; }
+                    errEl.style.display = 'none';
+                    addBtn.disabled = true; addBtn.textContent = 'Checking...';
+                    cb('token_utils_add_multi', '${data.popup_id}', val);
+                });
+                setTimeout(function(){ try { area.focus(); } catch(e){} }, 60);
+            """
+
+        def remove_js(self):
+            return "element.style.opacity = '0';"
+
+    @cui_new(type="callable", name="AccountInfoModal")
+    class AccountInfoModal:
+        _init_params = [
+            "self", "popup_id", "account_id", "token", "username", "display_name",
+            "user_id", "status_label", "platform_label", "avatar_url", "created",
+        ]
+
+        def __init__(self, popup_id=None, account_id=None, token=None, username=None,
+                     display_name=None, user_id=None, status_label=None,
+                     platform_label=None, avatar_url=None, created=None):
+            self.html = """
+                <div style="position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;padding:14px;background:rgba(0,0,0,.72);backdrop-filter:blur(5px);">
+                    <div class="ntu-modal">
+                        <div class="ntu-info-head">
+                            <img class="ntu-info-av" src="${data.avatar_url}" alt="" referrerpolicy="no-referrer">
+                            <div style="min-width:0;">
+                                <h3>${data.display_name}</h3>
+                                <div class="ntu-modal-note" style="margin:3px 0 0;">${data.username}</div>
+                            </div>
+                        </div>
+                        <div class="ntu-info-grid">
+                            <div class="ntu-info-item"><span>User ID</span><span>${data.user_id}</span></div>
+                            <div class="ntu-info-item"><span>Status</span><span>${data.status_label}</span></div>
+                            <div class="ntu-info-item"><span>Platform</span><span>${data.platform_label}</span></div>
+                            <div class="ntu-info-item"><span>Added</span><span>${data.created}</span></div>
+                        </div>
+                        <div class="ntu-modal-err" data-ntu-err></div>
+                        <textarea data-ntu-token style="display:none;">${data.token}</textarea>
+                        <div class="ntu-modal-row">
+                            <button type="button" class="ntu-mbtn" data-ntu-close>Close</button>
+                            <button type="button" class="ntu-mbtn" data-ntu-copy>Copy Token</button>
+                            <button type="button" class="ntu-mbtn ntu-mbtn-danger" data-ntu-del>Delete</button>
+                        </div>
+                    </div>
+                </div>
+            """
+
+        def create_js(self):
+            return _POPUP_CB_JS + """
+                element.setAttribute('data-ntu-popup', '${data.popup_id}');
+                var errEl = element.querySelector('[data-ntu-err]');
+                var copyBtn = element.querySelector('[data-ntu-copy]');
+                var delBtn = element.querySelector('[data-ntu-del]');
+                var tokenEl = element.querySelector('[data-ntu-token]');
+                var closed = false;
+                var onKey = function(e){ if(e.key === 'Escape') doClose(); };
+                function doClose(){ if(closed) return; closed = true; document.removeEventListener('keydown', onKey); if(element.remove) element.remove(); }
+                element.querySelectorAll('[data-ntu-close]').forEach(function(b){ b.addEventListener('click', doClose); });
+                document.addEventListener('keydown', onKey);
+
+                function showFallback(){
+                    tokenEl.style.display = 'block';
+                    tokenEl.readOnly = false;
+                    tokenEl.style.minHeight = '64px';
+                    errEl.textContent = 'Clipboard blocked. Select all & copy the token above.';
+                    errEl.style.display = 'block';
+                    try { tokenEl.focus(); tokenEl.select(); } catch(e){}
+                }
+                copyBtn.addEventListener('click', function(){
+                    var value = tokenEl.value || '';
+                    if(navigator.clipboard && navigator.clipboard.writeText){
+                        navigator.clipboard.writeText(value).then(function(){
+                            copyBtn.textContent = 'Copied';
+                            setTimeout(function(){ copyBtn.textContent = 'Copy Token'; }, 1600);
+                        }).catch(showFallback);
+                    } else {
+                        showFallback();
+                    }
+                });
+
+                var armed = false; var armTimer = null;
+                delBtn.addEventListener('click', function(){
+                    if(!armed){
+                        armed = true;
+                        delBtn.textContent = 'Delete?';
+                        delBtn.classList.add('ntu-mbtn-primary');
+                        armTimer = setTimeout(function(){ armed = false; delBtn.textContent = 'Delete'; delBtn.classList.remove('ntu-mbtn-primary'); }, 4000);
+                        return;
+                    }
+                    if(armTimer) clearTimeout(armTimer);
+                    delBtn.disabled = true; delBtn.textContent = 'Deleting...';
+                    cb('token_utils_delete_account', '${data.popup_id}', '${data.account_id}');
+                });
+            """
+
+        def remove_js(self):
+            return "element.style.opacity = '0';"
+
+    # ==================== ACCOUNT GATEWAY SESSION ====================
+    def _ui_refresh():
+        """Repaint the hero/section counters and the accounts table."""
+        try:
+            if callable(ui_state["push_live"]):
+                ui_state["push_live"]()
+            if callable(ui_state["push_rows"]):
+                ui_state["push_rows"]()
+        except Exception:
+            pass
+
+    gateway_slot = {"lock": None, "last": 0.0}
+
+    async def wait_for_gateway_start_slot():
+        """Space IDENTIFY handshakes ~0.5s apart so accounts do not log in at once."""
+        if gateway_slot["lock"] is None:
+            gateway_slot["lock"] = asyncio.Lock()
+        await gateway_slot["lock"].acquire()
+        delay = 0.5 - (time.monotonic() - gateway_slot["last"])
+        if delay > 0:
+            await asyncio.sleep(delay)
+        gateway_slot["last"] = time.monotonic()
+        return gateway_slot["lock"]
+
+    class AccountSession:
+        """One Discord gateway session that keeps an account online with a chosen
+        status and spoofed platform. Adapted from VC Manager's gateway client,
+        trimmed to presence only (no voice)."""
+
+        def __init__(self, token, record):
+            record = record if isinstance(record, dict) else {}
+            self.token = str(token or "").strip()
+            self.record_id = str(record.get("id") or "")
+            self.name = str(record.get("display_name") or record.get("name") or record.get("username") or "Account")
+            self.status = str(record.get("status") or "online")
+            if self.status not in STATUS_LABELS:
+                self.status = "online"
+            self.platform = str(record.get("platform") or "desktop")
+            if self.platform not in PLATFORM_PROPERTIES:
+                self.platform = "desktop"
+            self.user_id = str(record.get("user_id") or "") or None
+            self.username = str(record.get("username") or "")
+            self.display_name = str(record.get("display_name") or record.get("name") or "")
+            self.avatar_url = str(record.get("avatar_url") or "")
+
+            self.ws = None
+            self.http_session = None
+            self.session_id = None
+            self.resume_gateway_url = None
+            self.sequence = None
+
+            self.listener_task = None
+            self.heartbeat_task = None
+            self.reconnect_task = None
+            self.watchdog_task = None
+
+            self._closing = False
+            self._starting = False
+            self._reconnect_attempts = 0
+            self._retry_delay = None
+            self._resume_on_hello = False
+            self._gateway_generation = 0
+            self._heartbeat_acknowledged = True
+            self._terminal_failure = False
+            self._last_logged_error = ""
+
+            self.conn_status = "Idle"
+            self.last_error = ""
+
+        # ---- status helpers ----
+        def _set_conn(self, status, error=""):
+            self.conn_status = str(status or "Idle")
+            self.last_error = str(error or "")
+            if self.last_error and self.last_error != self._last_logged_error:
+                print(f"{LOG_PREFIX} {self.name}: {self.last_error}", type_="ERROR")
+                self._last_logged_error = self.last_error
+            elif not self.last_error and self.conn_status in ("Ready", "Connected"):
+                self._last_logged_error = ""
+            _ui_refresh()
+
+        @property
+        def online(self):
+            return self.conn_status in ("Ready", "Connected") and not self._terminal_failure
+
+        @staticmethod
+        def _normalise_close_code(close_code):
+            value = getattr(close_code, "value", close_code)
+            try:
+                return int(value) if value is not None else None
+            except (TypeError, ValueError):
+                return None
+
+        def _close_info(self, close_code):
+            """(status, message, should_reconnect, retry_delay) for a close code."""
+            code = self._normalise_close_code(close_code)
+            if code == 4004:
+                return ("Token rejected", "Discord rejected this token. It was marked invalid and will not be retried.", False, None)
+            if code in (4010, 4011, 4012, 4013, 4014):
+                return ("Gateway rejected", "Discord rejected the gateway configuration. Reload the updated script.", False, None)
+            if code == 4008:
+                return ("Rate limited", "Discord rate-limited this account's gateway. Waiting before retrying.", True, 300)
+            if code in (4007, 4009, 4000):
+                return ("Reconnecting", "", True, 5)
+            return ("Reconnecting", "", True, None)
+
+        def _clear_gateway_session(self):
+            self.session_id = None
+            self.sequence = None
+            self.resume_gateway_url = None
+            self._resume_on_hello = False
+
+        def _gateway_transport_alive(self):
+            listener_alive = bool(self.listener_task and not self.listener_task.done())
+            return bool(self.ws and not self.ws.closed and listener_alive)
+
+        @staticmethod
+        def _new_http_session():
+            timeout = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=None)
+            return aiohttp.ClientSession(timeout=timeout)
+
+        @staticmethod
+        def _normalise_gateway_base(value):
+            from urllib.parse import urlparse
+            raw = str(value or "").strip()
+            if not raw:
+                return "wss://gateway.discord.gg"
+            try:
+                parsed = urlparse(raw if "://" in raw else f"wss://{raw}")
+                hostname = str(parsed.hostname or "").lower().rstrip(".")
+                if parsed.scheme.lower() != "wss" or not (
+                    hostname == "gateway.discord.gg" or hostname.endswith(".discord.gg")
+                ):
+                    return "wss://gateway.discord.gg"
+                port = f":{parsed.port}" if parsed.port else ""
+                path = str(parsed.path or "").rstrip("/")
+                return f"wss://{hostname}{port}{path}"
+            except (TypeError, ValueError):
+                return "wss://gateway.discord.gg"
+
+        # ---- presence / platform ----
+        def _presence_payload(self, status=None):
+            return {"status": status or self.status, "since": 0, "activities": [], "afk": False}
+
+        async def send_presence(self, status=None):
+            if self.ws and not self.ws.closed:
+                try:
+                    await self.ws.send_json({"op": 3, "d": self._presence_payload(status)})
+                    return True
+                except Exception as error:
+                    print(f"{LOG_PREFIX} Could not update presence for {self.name}: {error}", type_="ERROR")
+            return False
+
+        async def apply_platform(self, platform):
+            """Re-identify with new platform properties by reopening the session."""
+            self.platform = platform if platform in PLATFORM_PROPERTIES else "desktop"
+            self._clear_gateway_session()
+            self._retry_delay = 1
+            if self.ws and not self.ws.closed:
+                try:
+                    await self.ws.close(code=1000, message=b"platform change")
+                except Exception as error:
+                    print(f"{LOG_PREFIX} Could not restart {self.name} for platform change: {error}", type_="ERROR")
+            else:
+                self._schedule_reconnect(0)
+
+        def _mark_invalid(self):
+            update_saved_token(self.record_id, valid=False)
+            _ui_refresh()
+
+        def _mark_ready(self):
+            update_saved_token(
+                self.record_id,
+                valid=True,
+                user_id=self.user_id or "",
+                username=self.username,
+                display_name=self.display_name,
+                avatar_url=self.avatar_url,
+            )
+            self._set_conn("Ready")
+
+        # ---- gateway handshake ----
+        async def _send_login(self, gateway_ws):
+            if self._resume_on_hello and self.session_id and self.sequence is not None:
+                await gateway_ws.send_json({
+                    "op": 6,
+                    "d": {"token": self.token, "session_id": self.session_id, "seq": self.sequence},
+                })
+                return
+            await gateway_ws.send_json({
+                "op": 2,
+                "d": {
+                    "token": self.token,
+                    "capabilities": 16381,
+                    "properties": build_identify_properties(self.platform),
+                    "presence": self._presence_payload(),
+                },
+            })
+
+        def _schedule_reconnect(self, delay=None):
+            if self._closing or self._terminal_failure:
+                return None
+            existing = self.reconnect_task
+            if existing and not existing.done():
+                return existing
+
+            async def reconnect_until_open():
+                next_delay = max(float(delay or 0), 0.0)
+                while not self._closing and not self._terminal_failure:
+                    if next_delay:
+                        await asyncio.sleep(next_delay)
+                    if self._closing or self._terminal_failure:
+                        return
+                    if await self.start_gateway():
+                        return
+                    self._reconnect_attempts += 1
+                    base_delay = min(5 * (2 ** min(self._reconnect_attempts - 1, 5)), 300)
+                    next_delay = base_delay + random.uniform(0.0, min(5.0, base_delay * 0.15))
+
+            self.reconnect_task = safe_create_task(reconnect_until_open())
+            return self.reconnect_task
+
+        def _ensure_watchdog(self):
+            existing = self.watchdog_task
+            if existing and not existing.done():
+                return existing
+
+            async def gateway_watchdog():
+                while not self._closing and not self._terminal_failure:
+                    await asyncio.sleep(20)
+                    if self._closing or self._terminal_failure:
+                        return
+                    if not self._gateway_transport_alive():
+                        stale_ws = self.ws
+                        if stale_ws and not stale_ws.closed:
+                            try:
+                                await stale_ws.close()
+                            except Exception as error:
+                                print(f"{LOG_PREFIX} Could not close stale gateway for {self.name}: {error}", type_="ERROR")
+                        if self.ws is stale_ws:
+                            self.ws = None
+                        self._schedule_reconnect(0)
+
+            self.watchdog_task = safe_create_task(gateway_watchdog())
+            return self.watchdog_task
+
+        async def start_gateway(self):
+            if self._terminal_failure:
+                return False
+            if self._gateway_transport_alive():
+                return True
+            if self.ws and not self.ws.closed:
+                stale_ws = self.ws
+                try:
+                    await stale_ws.close()
+                except Exception as error:
+                    print(f"{LOG_PREFIX} Could not reset stale gateway for {self.name}: {error}", type_="ERROR")
+                if self.ws is stale_ws:
+                    self.ws = None
+            if self._starting:
+                for _ in range(150):
+                    await asyncio.sleep(0.1)
+                    if self._gateway_transport_alive():
+                        return True
+                    if not self._starting:
+                        break
+                return self._gateway_transport_alive()
+
+            self._starting = True
+            start_lock = None
+            try:
+                self._closing = False
+                self._set_conn("Connecting")
+                if self.http_session is None or self.http_session.closed:
+                    self.http_session = self._new_http_session()
+                self._resume_on_hello = bool(self.session_id and self.sequence is not None)
+                start_lock = await wait_for_gateway_start_slot()
+
+                resume_base = self._normalise_gateway_base(self.resume_gateway_url)
+                gateway_bases = [resume_base]
+                generic_base = "wss://gateway.discord.gg"
+                if resume_base != generic_base:
+                    gateway_bases.append(generic_base)
+
+                connection_error = None
+                self.ws = None
+                for gateway_base in gateway_bases:
+                    gateway_base = self._normalise_gateway_base(gateway_base)
+                    gateway_url = f"{gateway_base.rstrip('/')}/?v=10&encoding=json"
+                    try:
+                        self.ws = await asyncio.wait_for(
+                            self.http_session.ws_connect(
+                                gateway_url, heartbeat=None, autoclose=True, autoping=True,
+                            ),
+                            timeout=20,
+                        )
+                        break
+                    except Exception as error:
+                        connection_error = error
+                        print(
+                            f"{LOG_PREFIX} {self.name} could not open {gateway_base}: "
+                            f"{type(error).__name__}: {error}",
+                            type_="ERROR",
+                        )
+
+                if self.ws is None:
+                    raise connection_error or ConnectionError("Discord Gateway connection failed")
+
+                self._gateway_generation += 1
+                gateway_generation = self._gateway_generation
+                gateway_ws = self.ws
+                self.listener_task = safe_create_task(self._gateway_loop(gateway_ws, gateway_generation))
+                if self.listener_task is None:
+                    self._set_conn("Gateway failed", "Nighty could not start the account gateway task. Restart Nighty and try again.")
+                    return False
+                self._ensure_watchdog()
+                return True
+            except Exception as error:
+                print(f"{LOG_PREFIX} Gateway connect failed for {self.name}: {error}", type_="ERROR")
+                self._set_conn("Gateway failed", "Could not reach Discord. Check your connection, VPN, or firewall, then try again.")
+                if self.http_session and not self.http_session.closed:
+                    await self.http_session.close()
+                self.http_session = None
+                self.ws = None
+                if not self._closing and not self._terminal_failure:
+                    self._schedule_reconnect(15)
+                return False
+            finally:
+                if start_lock and start_lock.locked():
+                    start_lock.release()
+                self._starting = False
+
+        async def _heartbeat(self, gateway_ws, gateway_generation, interval):
+            try:
+                interval_seconds = max(float(interval) / 1000.0, 1.0)
+                await asyncio.sleep(random.random() * interval_seconds)
+                while (
+                    self.ws is gateway_ws
+                    and self._gateway_generation == gateway_generation
+                    and not gateway_ws.closed
+                ):
+                    if not self._heartbeat_acknowledged:
+                        self._retry_delay = 5
+                        self._set_conn("Reconnecting", "Discord stopped acknowledging this account's heartbeat. Opening a fresh connection.")
+                        await gateway_ws.close(code=4000, message=b"Heartbeat ACK timeout")
+                        return
+                    self._heartbeat_acknowledged = False
+                    await gateway_ws.send_json({"op": 1, "d": self.sequence})
+                    await asyncio.sleep(interval_seconds)
+            except asyncio.CancelledError:
+                pass
+            except Exception as error:
+                if not self._closing:
+                    print(f"{LOG_PREFIX} Heartbeat stopped for {self.name}: {error}", type_="ERROR")
+
+        async def _gateway_loop(self, gateway_ws, gateway_generation):
+            should_reconnect = True
+            gateway_heartbeat_task = None
+            try:
+                async for msg in gateway_ws:
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        data = json.loads(msg.data)
+                        if data.get("s") is not None:
+                            self.sequence = data["s"]
+                        op = data.get("op")
+                        t = data.get("t")
+                        d = data.get("d")
+
+                        if op == 10:
+                            interval = d["heartbeat_interval"]
+                            self._heartbeat_acknowledged = True
+                            if gateway_heartbeat_task and not gateway_heartbeat_task.done():
+                                gateway_heartbeat_task.cancel()
+                            gateway_heartbeat_task = safe_create_task(
+                                self._heartbeat(gateway_ws, gateway_generation, interval)
+                            )
+                            self.heartbeat_task = gateway_heartbeat_task
+                            await self._send_login(gateway_ws)
+                        elif op == 1:
+                            await gateway_ws.send_json({"op": 1, "d": self.sequence})
+                        elif op == 11:
+                            self._heartbeat_acknowledged = True
+                        elif t == "READY":
+                            self.session_id = d.get("session_id")
+                            resume_url = str(d.get("resume_gateway_url") or "").strip()
+                            if resume_url:
+                                self.resume_gateway_url = resume_url
+                            user = d.get("user") or {}
+                            self.user_id = str(user.get("id")) if user.get("id") else self.user_id
+                            self.username = str(user.get("username") or self.username)
+                            self.display_name = str(user.get("global_name") or user.get("username") or self.display_name)
+                            self.avatar_url = avatar_url_for(self.user_id, user.get("avatar"))
+                            self._reconnect_attempts = 0
+                            self._mark_ready()
+                            await self.send_presence()
+                        elif t == "RESUMED":
+                            self._reconnect_attempts = 0
+                            self._set_conn("Ready")
+                            await self.send_presence()
+                        elif op == 7:
+                            self._set_conn("Reconnecting")
+                            await gateway_ws.close()
+                        elif op == 9:
+                            if not bool(d):
+                                self._clear_gateway_session()
+                            self._retry_delay = 8
+                            self._set_conn("Reconnecting")
+                            await gateway_ws.close()
+                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSE):
+                        close_code = getattr(gateway_ws, "close_code", None)
+                        status, message, should_reconnect, retry_delay = self._close_info(close_code)
+                        code_value = self._normalise_close_code(close_code)
+                        if code_value in (4007, 4009, 4000):
+                            self._clear_gateway_session()
+                        if code_value == 4004:
+                            self._mark_invalid()
+                        if not should_reconnect:
+                            self._terminal_failure = True
+                        self._retry_delay = retry_delay
+                        if close_code or not self._closing:
+                            self._set_conn(status, message)
+                        break
+                    elif msg.type == aiohttp.WSMsgType.ERROR:
+                        close_code = getattr(gateway_ws, "close_code", None)
+                        code_value = self._normalise_close_code(close_code)
+                        status, message, should_reconnect, retry_delay = self._close_info(close_code)
+                        if code_value in (4007, 4009, 4000):
+                            self._clear_gateway_session()
+                        if code_value == 4004:
+                            self._mark_invalid()
+                        if not should_reconnect:
+                            self._terminal_failure = True
+                        self._retry_delay = retry_delay
+                        exception = gateway_ws.exception()
+                        if exception and not self._closing:
+                            print(f"{LOG_PREFIX} {self.name} gateway transport error: {type(exception).__name__}: {exception}", type_="ERROR")
+                        self._set_conn(status, message)
+                        break
+            except asyncio.CancelledError:
+                should_reconnect = False
+                raise
+            except Exception as error:
+                print(f"{LOG_PREFIX} Gateway loop terminated for {self.name}: {error}", type_="ERROR")
+                if not self.last_error:
+                    self._set_conn("Gateway failed", "The account lost its Discord connection. Retrying.")
+            finally:
+                if not gateway_ws.closed:
+                    try:
+                        await gateway_ws.close()
+                    except Exception as error:
+                        print(f"{LOG_PREFIX} Could not close gateway for {self.name}: {error}", type_="ERROR")
+                is_current_generation = (
+                    self.ws is gateway_ws and self._gateway_generation == gateway_generation
+                )
+                if is_current_generation:
+                    self.ws = None
+                if gateway_heartbeat_task and not gateway_heartbeat_task.done():
+                    gateway_heartbeat_task.cancel()
+                if self.heartbeat_task is gateway_heartbeat_task:
+                    self.heartbeat_task = None
+                _ui_refresh()
+                if is_current_generation and not self._closing and should_reconnect and not self._terminal_failure:
+                    self._reconnect_attempts += 1
+                    delay = self._retry_delay or min(5 * (2 ** min(self._reconnect_attempts - 1, 5)), 300)
+                    delay += random.uniform(0.0, min(5.0, delay * 0.15))
+                    self._retry_delay = None
+                    self._schedule_reconnect(delay)
+
+        async def close(self):
+            self._closing = True
+            for task in (self.heartbeat_task, self.listener_task, self.reconnect_task, self.watchdog_task):
+                if task and not task.done():
+                    task.cancel()
+            if self.ws and not self.ws.closed:
+                try:
+                    await self.ws.close(code=1000, message=b"closing")
+                except Exception as error:
+                    print(f"{LOG_PREFIX} Could not close gateway for {self.name}: {error}", type_="ERROR")
+            if self.http_session and not self.http_session.closed:
+                await self.http_session.close()
+            self.http_session = None
+            self.conn_status = "Closed"
+
+    # ==================== SESSION MANAGEMENT ====================
+    def start_session(record):
+        """Create and start a gateway session for an enabled, valid record."""
+        tid = str(record.get("id") or "")
+        if not tid:
+            return None
+        if not record.get("enabled", True) or not record.get("valid", True):
+            return None
+        if not str(record.get("token") or "").strip():
+            return None
+        old = sessions.get(tid)
+        if old is not None:
+            safe_create_task(old.close())
+        session = AccountSession(record.get("token"), record)
+        sessions[tid] = session
+        safe_create_task(session.start_gateway())
+        return session
+
+    async def stop_session(tid, offline=True):
+        """Appear offline (best effort) then close and drop the session."""
+        tid = str(tid or "")
+        session = sessions.pop(tid, None)
+        if session is None:
+            return
+        if offline:
+            try:
+                await session.send_presence("invisible")
+                await asyncio.sleep(0.2)
+            except Exception:
+                pass
+        await session.close()
+
+    def init_sessions():
+        """Open a session for every enabled, valid token. The slot lock staggers
+        the IDENTIFY handshakes ~0.5s apart."""
+        data = load_tokens()
+        for record in data.get("tokens", []):
+            if record.get("enabled", True) and record.get("valid", True):
+                start_session(record)
+        _ui_refresh()
+
+    # ==================== POPUP BRIDGE HELPERS ====================
+    def _popup_selector(popup_id, inner=""):
+        suffix = (" " + inner) if inner else ""
+        return "[data-ntu-popup=\"" + str(popup_id) + "\"]" + suffix
+
+    def _close_popup(popup_id):
+        try:
+            evaluate_js(
+                "(function(){var w=document.querySelector('" + _popup_selector(popup_id)
+                + "'); if(w&&w.remove) w.remove();})();"
+            )
+        except Exception:
+            pass
+
+    def _popup_progress(popup_id, text):
+        try:
+            evaluate_js(
+                "(function(){var e=document.querySelector('" + _popup_selector(popup_id, "[data-ntu-progress]")
+                + "'); if(e) e.textContent=" + json.dumps(str(text)) + ";})();"
+            )
+        except Exception:
+            pass
+
+    def _popup_error(popup_id, text, add_label="Add"):
+        try:
+            evaluate_js(
+                "(function(){var root=document.querySelector('" + _popup_selector(popup_id) + "'); if(!root) return;"
+                "var e=root.querySelector('[data-ntu-err]'); if(e){ e.textContent=" + json.dumps(str(text)) + "; e.style.display='block'; }"
+                "var b=root.querySelector('[data-ntu-add]'); if(b){ b.disabled=false; b.textContent=" + json.dumps(str(add_label)) + "; }"
+                "})();"
+            )
+        except Exception:
+            pass
+
+    # ==================== ADD / DELETE CALLBACKS ====================
+    async def _do_add_single(popup_id, token):
+        token = str(token or "").strip().strip('"').strip("'")
+        if len(token) < 30:
+            _popup_error(popup_id, "That does not look like a Discord token.")
+            tab.toast("Invalid token", "Paste a full Discord token.", "ERROR")
+            return
+        data = load_tokens()
+        if any(str(item.get("token") or "") == token for item in data.get("tokens", [])):
+            _close_popup(popup_id)
+            tab.toast("Already added", "That token is already in the list.", "INFO")
+            return
+        result = await verify_token(token)
+        if not result or not result.get("ok"):
+            reason = (result or {}).get("reason", "network")
+            if reason == "invalid":
+                title, detail = "Invalid token", "Discord rejected this token."
+            elif reason == "network":
+                title, detail = "Network error", "Could not reach Discord. Check your connection and try again."
+            else:
+                title, detail = "Token rejected", "Discord would not accept this token right now."
+            _popup_error(popup_id, detail)
+            tab.toast(title, detail, "ERROR")
+            return
+        user_id = result.get("user_id") or ""
+        username = result.get("username") or "account"
+        if user_id and any(str(item.get("user_id") or "") == user_id for item in data.get("tokens", [])):
+            _close_popup(popup_id)
+            tab.toast("Already added", f"@{username} is already in the list.", "INFO")
+            return
+        record = build_record(token, result)
+        with file_lock:
+            data = load_tokens()
+            data.setdefault("tokens", []).append(record)
+            save_tokens(data)
+        start_session(record)
+        _close_popup(popup_id)
+        tab.toast("Account added", f"@{username} is online.", "SUCCESS")
+        _ui_refresh()
+
+    async def _do_add_multi(popup_id, text):
+        raw_lines = [line.strip().strip('"').strip("'") for line in str(text or "").splitlines()]
+        lines = [line for line in raw_lines if line]
+        seen = set()
+        unique = []
+        for line in lines:
+            if line not in seen:
+                seen.add(line)
+                unique.append(line)
+        if not unique:
+            _popup_error(popup_id, "Paste at least one token.")
+            return
+        data = load_tokens()
+        existing_tokens = {str(item.get("token") or "") for item in data.get("tokens", [])}
+        existing_users = {str(item.get("user_id") or "") for item in data.get("tokens", []) if item.get("user_id")}
+        total = len(unique)
+        added = 0
+        skipped = 0
+        new_records = []
+        new_users = set()
+        for index, token in enumerate(unique):
+            _popup_progress(popup_id, f"Checking {index + 1}/{total}...")
+            if len(token) < 30 or token in existing_tokens:
+                skipped += 1
+                continue
+            result = await verify_token(token)
+            if result and result.get("ok"):
+                user_id = result.get("user_id") or ""
+                if user_id and (user_id in existing_users or user_id in new_users):
+                    skipped += 1
+                    continue
+                record = build_record(token, result)
+                new_records.append(record)
+                if user_id:
+                    new_users.add(user_id)
+                existing_tokens.add(token)
+                added += 1
+            else:
+                skipped += 1
+            await asyncio.sleep(0.2)
+
+        if new_records:
+            with file_lock:
+                data = load_tokens()
+                data.setdefault("tokens", []).extend(new_records)
+                save_tokens(data)
+            for record in new_records:
+                start_session(record)
+        _close_popup(popup_id)
+        tab.toast(
+            "Tokens checked",
+            f"Added {added}, skipped {skipped} invalid/duplicate.",
+            "SUCCESS" if added else "INFO",
+        )
+        _ui_refresh()
+
+    async def _do_delete(popup_id, account_id):
+        tid = str(account_id or "")
+        await stop_session(tid, offline=True)
+        removed = 0
+        with file_lock:
+            data = load_tokens()
+            before = len(data.get("tokens", []))
+            data["tokens"] = [item for item in data.get("tokens", []) if str(item.get("id") or "") != tid]
+            removed = before - len(data["tokens"])
+            save_tokens(data)
+        _close_popup(popup_id)
+        if removed:
+            tab.toast("Account removed", "The token was deleted.", "SUCCESS")
+        else:
+            tab.toast("Not removed", "That account was not found.", "ERROR")
+        _ui_refresh()
+
+    def token_utils_add_token(popup_id, token):
+        safe_create_task(_do_add_single(popup_id, token))
+
+    def token_utils_add_multi(popup_id, text):
+        safe_create_task(_do_add_multi(popup_id, text))
+
+    def token_utils_delete_account(popup_id, account_id):
+        safe_create_task(_do_delete(popup_id, account_id))
+
+    # ==================== MODAL OPENERS ====================
+    def _format_created(iso_value):
+        try:
+            parsed = datetime.fromisoformat(str(iso_value).replace("Z", "+00:00"))
+            return parsed.strftime("%b %d, %Y")
+        except Exception:
+            return "Unknown"
+
+    def open_token_input_modal():
+        tab.tokeninputmodal(popup_id="ntu-pop-" + uuid.uuid4().hex)
+
+    def open_multi_modal():
+        tab.multitokenmodal(popup_id="ntu-pop-" + uuid.uuid4().hex)
+
+    def open_account_info_modal(record):
+        status = str(record.get("status") or "online")
+        tab.accountinfomodal(
+            popup_id="ntu-pop-" + uuid.uuid4().hex,
+            account_id=str(record.get("id") or ""),
+            token=str(record.get("token") or ""),
+            username="@" + html_escape(str(record.get("username") or "unknown")),
+            display_name=html_escape(str(record.get("display_name") or record.get("name") or "Account")),
+            user_id=html_escape(str(record.get("user_id") or "-")),
+            status_label=STATUS_LABELS.get(status, "Online"),
+            platform_label=html_escape(PLATFORM_LABELS.get(record.get("platform", "desktop"), "Desktop")),
+            avatar_url=html_escape(str(record.get("avatar_url") or avatar_url_for(record.get("user_id"), None))),
+            created=html_escape(_format_created(record.get("created_at"))),
+        )
+
+    # ==================== ROW ACTION DISPATCH ====================
+    async def _do_row_action(action, tid, value):
+        tid = str(tid or "")
+        data = load_tokens()
+        record = find_token(data, tid)
+        if record is None:
+            return
+        session = sessions.get(tid)
+        if action in ("status", "set-status"):
+            new_status = value if value in STATUS_LABELS else str(record.get("status") or "online")
+            update_saved_token(tid, status=new_status)
+            if session is not None:
+                session.status = new_status
+                await session.send_presence()
+            _ui_refresh()
+        elif action == "platform":
+            new_platform = value if value in PLATFORM_PROPERTIES else str(record.get("platform") or "desktop")
+            update_saved_token(tid, platform=new_platform)
+            if session is not None:
+                await session.apply_platform(new_platform)
+            _ui_refresh()
+        elif action == "toggle":
+            enabled = not bool(record.get("enabled", True))
+            update_saved_token(tid, enabled=enabled)
+            if enabled:
+                fresh = find_token(load_tokens(), tid)
+                if fresh and fresh.get("valid", True):
+                    start_session(fresh)
+                else:
+                    tab.toast("Can't enable", "This token is invalid. Delete it and add a fresh one.", "ERROR")
+            else:
+                await stop_session(tid, offline=True)
+            _ui_refresh()
+        elif action == "info":
+            fresh = find_token(load_tokens(), tid)
+            if fresh:
+                open_account_info_modal(fresh)
+
+    def handle_row_action(value):
+        try:
+            payload = json.loads(value) if value else {}
+        except (TypeError, ValueError):
+            return
+        if not isinstance(payload, dict):
+            return
+        action = str(payload.get("action") or "")
+        tid = str(payload.get("id") or "")
+        raw_value = str(payload.get("value") or "")
+        if not action or not tid:
+            return
+        safe_create_task(_do_row_action(action, tid, raw_value))
+
+    # ==================== LIVE STATE PUSH ====================
+    ACCOUNTS_PAGER_ID = "ntu-accounts-pager"
+
+    def compute_stats():
+        data = load_tokens()
+        tokens = data.get("tokens", [])
+        total = len(tokens)
+        valid = sum(1 for item in tokens if item.get("valid", True))
+        invalid = total - valid
+        online = 0
+        for item in tokens:
+            session = sessions.get(str(item.get("id") or ""))
+            if item.get("enabled", True) and item.get("valid", True) and session is not None and session.online:
+                online += 1
+        return {"total": total, "valid": valid, "invalid": invalid, "online": online}
+
+    def push_live_state():
+        stats = compute_stats()
+        running = any(not session._terminal_failure for session in sessions.values())
+        invalid_word = "1 invalid token" if stats["invalid"] == 1 else f"{stats['invalid']} invalid tokens"
+        sub = f"{stats['online']}/{stats['total']} accounts online · {invalid_word}"
+        totals = f"Total tokens: {stats['total']} · Valid: {stats['valid']} · Invalid: {stats['invalid']}"
+        payload = {
+            "sub": sub,
+            "totals": totals,
+        }
+        try:
+            evaluate_js("window.ntuUI && window.ntuUI.update(" + json.dumps(payload) + ")")
+        except Exception as error:
+            print(f"{LOG_PREFIX} Could not push live state: {error}", type_="ERROR")
+
+    def account_rows_payload():
+        data = load_tokens()
+        rows = []
+        for item in data.get("tokens", []):
+            tid = str(item.get("id") or "")
+            session = sessions.get(tid)
+            enabled = bool(item.get("enabled", True))
+            valid = bool(item.get("valid", True))
+            if session is not None:
+                online = session.online
+                conn = session.conn_status
+            else:
+                online = False
+                conn = "Disabled" if not enabled else ("Invalid" if not valid else "Offline")
+            platform = str(item.get("platform") or "desktop")
+            rows.append({
+                "id": tid,
+                "avatar_url": str(item.get("avatar_url") or avatar_url_for(item.get("user_id"), None)),
+                "display_name": str(item.get("display_name") or item.get("name") or item.get("username") or "Account"),
+                "username": str(item.get("username") or ""),
+                "status": str(item.get("status") or "online"),
+                "platform": platform,
+                "platform_label": PLATFORM_LABELS.get(platform, "Desktop"),
+                "enabled": enabled,
+                "valid": valid,
+                "online": online,
+                "conn": conn,
+            })
+        return rows
+
+    def update_account_rows():
+        rows = account_rows_payload()
+        try:
+            evaluate_js(
+                "window.ntuAccounts && window.ntuAccounts.update("
+                + json.dumps(ACCOUNTS_PAGER_ID) + ", " + json.dumps(rows) + ")"
+            )
+        except Exception as error:
+            print(f"{LOG_PREFIX} Could not push account rows: {error}", type_="ERROR")
+
+    # ==================== TAB / UI ====================
+    tab = Tab(name="Token Utils", title="Token Utils", icon="key", gap=5)
+    bot._token_utils_tab = tab
+    # One stacked column of full-width cards: Nighty "columns" never wrap, so
+    # side-by-side layouts get crushed on phones.
+    main = tab.create_container(type="rows", gap=5, width="full", height="auto")
+
+    def new_card(gap=4):
+        return main.create_card(width="full", height="auto", gap=gap, disallow_shrink=True)
+
+    def status_items():
+        return [{"id": key, "title": STATUS_LABELS[key]} for key in STATUS_ORDER]
+
+    def platform_items():
+        return [{"id": key, "title": PLATFORM_LABELS[key]} for key in PLATFORM_ORDER]
+
+    # ---------- CARD 1: title / hero ----------
+    hero_card = new_card(gap=3)
+    hero_card.create_ui_element(UI.Hero, version=SCRIPT_VERSION)
+
+    # Update notice: inline fallback for clients that cannot show the dialog.
+    update_text = hero_card.create_ui_element(UI.Text, content="-", size="sm", color="#c7cdff", visible=False)
+    update_button = hero_card.create_ui_element(UI.Button, label="Dismiss", color="default", variant="bordered", full_width=True, visible=False)
+    fallback_notices = {}
+    pending_notices = set()
+
+    def refresh_update_fallback():
+        if fallback_notices:
+            update_text.content = next(iter(fallback_notices.values()))
+        has_notice = bool(fallback_notices)
+        update_text.visible = has_notice
+        update_button.visible = has_notice
+
+    def token_utils_dismiss_notice():
+        if fallback_notices:
+            token = next(iter(fallback_notices))
+            pending_notices.discard(token)
+            fallback_notices.pop(token, None)
+            refresh_update_fallback()
+
+    update_button.onClick = token_utils_dismiss_notice
+
+    def token_utils_notice_rendered(token):
+        token = str(token or "")
+        if token in pending_notices:
+            pending_notices.discard(token)
+            if token in fallback_notices:
+                fallback_notices.pop(token, None)
+                refresh_update_fallback()
+
+    def show_update_notice(title, message):
+        token = uuid.uuid4().hex
+        pending_notices.add(token)
+        payload = json.dumps([title, message, PROJECT_URL, token])
+        try:
+            evaluate_js("""(([title, message, url, token]) => {
+                const dialog = document.createElement('dialog');
+                dialog.setAttribute('aria-label', title);
+                dialog.style.cssText = 'position:fixed;inset:0;margin:auto;width:min(90vw,26rem);height:fit-content;box-sizing:border-box;padding:22px;border:1px solid rgba(88,101,242,.45);border-radius:16px;background:radial-gradient(120% 160% at 0% 0%,rgba(88,101,242,.22),rgba(88,101,242,0) 60%),#15151d;color:#e5e7eb;z-index:1000000;box-shadow:0 20px 60px rgba(0,0,0,.55);font-family:inherit';
+                const tag = document.createElement('div');
+                tag.textContent = 'TOKEN UTILS';
+                tag.style.cssText = 'font-size:10px;font-weight:800;letter-spacing:.09em;color:#a5b4fc';
+                const heading = document.createElement('div');
+                heading.textContent = title;
+                heading.style.cssText = 'font-size:17px;font-weight:800;margin-top:4px';
+                const body = document.createElement('p');
+                body.textContent = message;
+                body.style.cssText = 'font-size:13px;color:#cbd5e1;margin:10px 0 18px;line-height:1.45';
+                const row = document.createElement('div');
+                row.style.cssText = 'display:flex;gap:10px;justify-content:flex-end';
+                const dismiss = document.createElement('button');
+                dismiss.textContent = 'Later';
+                dismiss.style.cssText = 'padding:8px 14px;border-radius:10px;border:1px solid rgba(255,255,255,.14);background:transparent;color:#e5e7eb;font-weight:700;cursor:pointer';
+                dismiss.onclick = () => dialog.remove();
+                const link = document.createElement('a');
+                link.textContent = 'Open repository';
+                link.href = url;
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.style.cssText = 'padding:8px 14px;border-radius:10px;background:linear-gradient(135deg,#5865f2,#4752c4);color:#fff;font-weight:700;text-decoration:none';
+                row.append(dismiss, link);
+                dialog.append(tag, heading, body, row);
+                document.body.append(dialog);
+                if (typeof dialog.showModal === 'function') dialog.showModal();
+                else dialog.setAttribute('open', '');
+                window.pywebview && window.pywebview.api && window.pywebview.api.customCallback('token_utils_notice_rendered', token);
+            })(""" + payload + ");")
+        except Exception:
+            pass
+
+        async def check_delivery():
+            await asyncio.sleep(3)
+            if token in pending_notices:
+                fallback_notices[token] = f"{title}: {message} {PROJECT_URL}"
+                refresh_update_fallback()
+
+        safe_create_task(check_delivery())
+
+    def _version_tuple(value):
+        parts = [int(part) for part in re.findall(r"\d+", str(value or ""))[:3]]
+        return tuple((parts + [0, 0, 0])[:3])
+
+    async def check_update():
+        """Read SCRIPT_VERSION from the repo's main branch. Never runs remote code."""
+        try:
+            timeout = aiohttp.ClientTimeout(total=12)
+            headers = {"User-Agent": f"Nighty-Token-Utils/{SCRIPT_VERSION}"}
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.get(VERSION_SOURCE) as response:
+                    if response.status != 200:
+                        return
+                    size = 0
+                    async for line in response.content:
+                        size += len(line)
+                        if size > 32768 or len(line) > 4096:
+                            return
+                        match = re.fullmatch(rb'\s*SCRIPT_VERSION\s*=\s*"(\d{1,6}(?:\.\d{1,6}){1,2})"\s*', line)
+                        if match:
+                            latest = match[1].decode("ascii")
+                            if _version_tuple(latest) > _version_tuple(SCRIPT_VERSION):
+                                show_update_notice(
+                                    "Update available",
+                                    f"Installed: V{SCRIPT_VERSION}. Available: V{latest}. "
+                                    "Replace tokenutils.py and reload it in Nighty.",
+                                )
+                            return
+        except (OSError, asyncio.TimeoutError, ValueError, aiohttp.ClientError):
+            return
+
+    def start_update_check():
+        safe_create_task(check_update())
+
+    # ---------- CARD 2: token management ----------
+    manage_card = new_card(gap=4)
+    manage_card.create_ui_element(UI.Section, title="Token Management", subtitle="Loading...", subkey="totals")
+    add_token_button = manage_card.create_ui_element(UI.Button, label="Add Token", color="primary", variant="solid", full_width=True)
+    add_multi_button = manage_card.create_ui_element(UI.Button, label="Add Multiple", color="default", variant="bordered", full_width=True)
+    refresh_button = manage_card.create_ui_element(UI.Button, label="Refresh", color="default", variant="flat", full_width=True)
+
+    add_token_button.onClick = open_token_input_modal
+    add_multi_button.onClick = open_multi_modal
+
+    async def refresh_all():
+        checked = 0
+        data = load_tokens()
+        for item in list(data.get("tokens", [])):
+            if not item.get("valid", True):
+                continue
+            result = await verify_token(item.get("token", ""))
+            if result and result.get("ok"):
+                update_saved_token(
+                    str(item.get("id") or ""),
+                    valid=True,
+                    user_id=result.get("user_id") or "",
+                    username=result.get("username") or "",
+                    display_name=(result.get("global_name") or result.get("username") or item.get("display_name") or ""),
+                    avatar_url=avatar_url_for(result.get("user_id"), result.get("avatar")),
+                )
+            elif result and result.get("reason") == "invalid":
+                update_saved_token(str(item.get("id") or ""), valid=False)
+                await stop_session(str(item.get("id") or ""), offline=False)
+            checked += 1
+            await asyncio.sleep(0.2)
+        _ui_refresh()
+        tab.toast("Refreshed", f"Re-checked {checked} valid token(s).", "SUCCESS")
+
+    async def on_refresh():
+        if refresh_button.loading:
+            return
+        refresh_button.loading = True
+        try:
+            await refresh_all()
+        finally:
+            refresh_button.loading = False
+
+    refresh_button.onClick = on_refresh
+
+    # ---------- CARD 3: accounts table ----------
+    accounts_card = new_card(gap=4)
+    accounts_card.create_ui_element(UI.Section, title="Accounts", subtitle="Set a status and platform per account, or apply to all.", subkey="")
+
+    apply_pending = {"status": "online", "platform": "desktop"}
+    status_all = accounts_card.create_ui_element(
+        UI.Select, label="Status (all)", items=status_items(),
+        selected_items=["online"], mode="single", full_width=True,
+    )
+    platform_all = accounts_card.create_ui_element(
+        UI.Select, label="Platform (all)", items=platform_items(),
+        selected_items=["desktop"], mode="single", full_width=True,
+    )
+    apply_all_button = accounts_card.create_ui_element(UI.Button, label="Apply to all", color="primary", variant="bordered", full_width=True)
+
+    def on_status_all(selected):
+        choice = (selected or ["online"])[0]
+        apply_pending["status"] = choice if choice in STATUS_LABELS else "online"
+
+    def on_platform_all(selected):
+        choice = (selected or ["desktop"])[0]
+        apply_pending["platform"] = choice if choice in PLATFORM_PROPERTIES else "desktop"
+
+    status_all.onChange = on_status_all
+    platform_all.onChange = on_platform_all
+
+    async def on_apply_all():
+        if apply_all_button.loading:
+            return
+        apply_all_button.loading = True
+        try:
+            new_status = apply_pending["status"]
+            new_platform = apply_pending["platform"]
+            data = load_tokens()
+            for item in data.get("tokens", []):
+                tid = str(item.get("id") or "")
+                update_saved_token(tid, status=new_status, platform=new_platform)
+                session = sessions.get(tid)
+                if session is not None:
+                    session.status = new_status
+                    if session.platform != new_platform:
+                        await session.apply_platform(new_platform)
+                    else:
+                        await session.send_presence()
+            _ui_refresh()
+            tab.toast(
+                "Applied",
+                f"All accounts set to {STATUS_LABELS[new_status]} on {PLATFORM_LABELS[new_platform]}.",
+                "SUCCESS",
+            )
+        finally:
+            apply_all_button.loading = False
+
+    apply_all_button.onClick = on_apply_all
+
+    accounts_card.create_ui_element(UI.AccountsPager, pager_id=ACCOUNTS_PAGER_ID, on_action=handle_row_action)
+
+    # ==================== CALLBACK REGISTRATION ====================
+    def register_callbacks():
+        for callback in (
+            token_utils_add_token,
+            token_utils_add_multi,
+            token_utils_delete_account,
+            token_utils_notice_rendered,
+        ):
+            try:
+                callback_store.register(callback)
+            except Exception as error:
+                print(f"{LOG_PREFIX} Could not register callback {callback.__name__}: {error}", type_="ERROR")
+
+    # ==================== BOOTSTRAP ====================
+    ui_state["push_live"] = push_live_state
+    ui_state["push_rows"] = update_account_rows
+
+    register_callbacks()
+    tab.render()
+    push_live_state()
+    update_account_rows()
+    start_update_check()
+    init_sessions()
+
+
+token_utils_script()
