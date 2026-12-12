@@ -1,14 +1,20 @@
-# Token Utils V0.0.1 - multi-account session/presence manager for Nighty
+# Token Utils V0.0.2 - multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
 
+# --- V0.0.2 ---
+# - Removed platform spoofing (Android/iOS/Web/Xbox/PS/VR): Discord now detects
+#   spoofed platforms and invalidates the tokens. Every session identifies as
+#   the standard desktop client, matching VC Manager.
+# - Per-row layout simplified: Account | Status | Controls.
+# - "Set Status (all)" merges the old Apply-to-all (status-only now).
+#
 # --- V0.0.1 ---
 # - Initial release.
 # - Keep multiple Discord accounts online from one Nighty tab. Each saved token
 #   opens its own gateway session (IDENTIFY op2, heartbeat op1, presence op3) and
 #   reconnects on its own with exponential backoff and jitter.
-# - Per-account status (online / idle / dnd) and platform (Android, iOS, Desktop,
-#   Web, Xbox, PlayStation, VR). Changing a platform re-identifies that session so
-#   Discord shows the new client. "Apply to all" writes every account at once;
+# - Per-account status (online / idle / dnd), applied live through gateway
+#   presence. "Set Status" and "Apply to all" write every account at once;
 #   per-row controls override just that account afterwards.
 # - Add one token or paste many at once. Every token is verified against
 #   /users/@me before it is saved. Invalid tokens are flagged, never retried.
@@ -21,7 +27,7 @@
 @nightyScript(
     name="Token Utils",
     author="Mime | <@957164619061932045>",
-    description="Keep multiple accounts online with per-account status and platform controls.",
+    description="Keep multiple accounts online with per-account status controls.",
     usage="UI tab: Token Utils"
 )
 def token_utils_script():
@@ -30,7 +36,7 @@ def token_utils_script():
     -----------
     A multi-account session / presence manager for Nighty. Saved user tokens are
     kept online through their own Discord gateway sessions, each with an
-    independent status and spoofed platform. The whole tool lives in one custom
+    independent presence status. The whole tool lives in one custom
     Nighty tab ("Token Utils").
 
     Display cards are drawn with the CUI custom-element layer copied from the
@@ -60,7 +66,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.1"
+    SCRIPT_VERSION = "0.0.2"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -165,92 +171,45 @@ def token_utils_script():
         except Exception as error:
             print(f"{LOG_PREFIX} Could not close a stale session: {error}", type_="ERROR")
 
-    # ==================== PLATFORMS ====================
-    # IDENTIFY property overrides per spoofed platform (from PlatformSpoofer).
-    PLATFORM_PROPERTIES = {
-        "android": {"os": "Android", "browser": "Discord Android", "device": "Pixel 8 Pro",
-                    "system_locale": "en-US", "client_version": "262.5 - rn", "release_channel": "googleRelease",
-                    "os_version": "14", "os_sdk_version": "34", "client_build_number": 262205,
-                    "client_event_source": None, "_user_agent": "Discord-Android/262205;RNA", "_kind": "mobile"},
-        "ios": {"os": "iOS", "browser": "Discord iOS", "device": "iPhone 15 Pro",
-                "system_locale": "en-US", "client_version": "262.5", "release_channel": "appleRelease",
-                "os_version": "17.4.1", "os_sdk_version": "21D61", "client_build_number": 262205,
-                "client_event_source": None,
-                "_user_agent": "Discord-iOS/262205;RNA", "_kind": "mobile"},
-        "desktop": {"os": "Windows", "browser": "Discord Client", "release_channel": "stable",
-                    "client_version": "1.0.9175", "os_version": "10.0.22631", "os_arch": "x64",
-                    "app_arch": "x64", "system_locale": "en-US",
-                    "browser_user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                                           "(KHTML, like Gecko) discord/1.0.9175 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36"),
-                    "browser_version": "32.2.7", "client_build_number": 356945,
-                    "native_build_number": 56903, "client_event_source": None,
-                    "_user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                                    "(KHTML, like Gecko) discord/1.0.9175 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36"),
-                    "_kind": "desktop"},
-        "web": {"os": "Windows", "browser": "Chrome", "device": "", "system_locale": "en-US",
-                "browser_user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                                       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
-                "browser_version": "131.0.0.0", "os_version": "10", "referrer": "",
-                "referring_domain": "", "referrer_current": "", "referring_domain_current": "",
-                "release_channel": "stable", "client_build_number": 356945,
-                "client_event_source": None,
-                "_user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
-                "_kind": "web"},
-        "xbox": {"os": "Xbox", "browser": "Discord Embedded", "release_channel": "stable",
-                 "system_locale": "en-US", "client_version": "1.0.9175", "client_build_number": 356945,
-                 "client_event_source": None,
-                 "_user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                                 "(KHTML, like Gecko) discord/1.0.9175 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36"),
-                 "_kind": "desktop"},
-        "playstation": {"os": "PlayStation", "browser": "Discord Embedded", "release_channel": "stable",
-                        "system_locale": "en-US", "client_version": "1.0.9175", "client_build_number": 356945,
-                        "client_event_source": None,
-                        "_user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                                        "(KHTML, like Gecko) discord/1.0.9175 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36"),
-                        "_kind": "desktop"},
-        "vr": {"os": "Android", "browser": "Discord VR", "device": "Discord VR",
-               "system_locale": "en-US", "client_version": "262.5 - rn", "release_channel": "googleRelease",
-               "os_version": "14", "os_sdk_version": "34", "client_build_number": 262205,
-               "client_event_source": None,
-               "_user_agent": "Discord-Android/262205;RNA", "_kind": "mobile"},
-    }
-    PLATFORM_ORDER = ["android", "ios", "desktop", "web", "xbox", "playstation", "vr"]
-    PLATFORM_LABELS = {
-        "android": "Android",
-        "ios": "iOS",
-        "desktop": "Desktop",
-        "web": "Web",
-        "xbox": "Xbox",
-        "playstation": "PlayStation",
-        "vr": "VR",
-    }
+    # ==================== CLIENT PROFILE ====================
+    # Platform spoofing was removed: Discord now detects spoofed platforms and
+    # invalidates tokens that re-identify with them. Every session identifies
+    # as the standard desktop client, exactly like VC Manager does.
+    DESKTOP_USER_AGENT = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) discord/1.0.9175 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36"
+    )
+
     STATUS_ORDER = ["online", "idle", "dnd"]
     STATUS_LABELS = {"online": "Online", "idle": "Idle", "dnd": "DND"}
     STATUS_COLORS = {"online": "#23a55a", "idle": "#f0b232", "dnd": "#f23f43"}
 
-    def get_client_profile(platform="desktop"):
-        """Full client profile (properties + user agent) for a platform, copied
-        from how VC Manager builds its gateway and REST identities."""
-        key = str(platform or "desktop").strip().lower()
-        return PLATFORM_PROPERTIES.get(key, PLATFORM_PROPERTIES["desktop"])
+    def build_identify_properties():
+        """Properties sent in IDENTIFY (op 2): the standard desktop client."""
+        return {
+            "os": "Windows",
+            "browser": "Discord Client",
+            "release_channel": "stable",
+            "client_version": "1.0.9175",
+            "os_version": "10.0.22631",
+            "os_arch": "x64",
+            "app_arch": "x64",
+            "system_locale": "en-US",
+            "browser_user_agent": DESKTOP_USER_AGENT,
+            "browser_version": "32.2.7",
+            "client_build_number": 356945,
+            "native_build_number": 56903,
+            "client_event_source": None,
+        }
 
-    def build_identify_properties(platform, device_vendor_id=None):
-        """Properties sent in IDENTIFY (op 2). Internal keys are stripped."""
-        props = {k: v for k, v in get_client_profile(platform).items() if not k.startswith("_")}
-        if str(platform or "").lower() in ("android", "vr") and device_vendor_id:
-            props["device_vendor_id"] = str(device_vendor_id)
-        return props
-
-    def build_discord_rest_headers(token_value, platform="desktop", device_vendor_id=None, json_body=False):
+    def build_discord_rest_headers(token_value, json_body=False):
         """REST headers with X-Super-Properties, copied from VC Manager."""
-        props = build_identify_properties(platform, device_vendor_id)
         super_props = base64.b64encode(
-            json.dumps(props, separators=(",", ":")).encode("utf-8")
+            json.dumps(build_identify_properties(), separators=(",", ":")).encode("utf-8")
         ).decode("ascii")
         headers = {
             "Authorization": token_value,
-            "User-Agent": get_client_profile(platform).get("_user_agent", "Mozilla/5.0"),
+            "User-Agent": DESKTOP_USER_AGENT,
             "X-Super-Properties": super_props,
             "X-Discord-Locale": "en-US",
         }
@@ -388,24 +347,22 @@ def token_utils_script():
             "valid": True,
             "enabled": True,
             "status": "online",
-            "platform": "desktop",
             "user_id": user_id,
             "username": username,
             "display_name": global_name,
             "avatar_url": avatar_url_for(user_id, avatar_hash),
-            "device_vendor_id": uuid.uuid4().hex,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
 
     # ==================== TOKEN VERIFICATION ====================
-    async def verify_token(token, platform="desktop", device_vendor_id=None):
+    async def verify_token(token):
         """GET /users/@me with full client headers (X-Super-Properties etc.),
         the same way VC Manager verifies a token before opening a gateway."""
         token = str(token or "").strip()
         if not token:
             return {"ok": False, "reason": "invalid"}
         timeout = aiohttp.ClientTimeout(total=12)
-        headers = build_discord_rest_headers(token, platform=platform, device_vendor_id=device_vendor_id)
+        headers = build_discord_rest_headers(token)
         url = "https://discord.com/api/v10/users/@me"
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -894,10 +851,10 @@ def token_utils_script():
     .ntu-acc-nav{width:24px;height:26px;display:inline-flex;align-items:center;justify-content:center;border:1px solid rgba(255,255,255,.14);
       background:rgba(255,255,255,.05);border-radius:7px;cursor:pointer;font-size:16px;line-height:1;color:inherit}
     .ntu-acc-nav:disabled{opacity:.4;cursor:not-allowed}
-    .ntu-acc-head{display:grid;grid-template-columns:minmax(150px,1.5fr) 92px 104px minmax(300px,1.8fr);gap:10px;
+    .ntu-acc-head{display:grid;grid-template-columns:minmax(150px,1.5fr) 92px minmax(300px,2.4fr);gap:10px;
       padding:10px 12px;margin-top:34px;background:rgba(255,255,255,.06);border-radius:9px;font-size:11px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;color:#94a3b8}
     .ntu-acc-rows{display:flex;flex-direction:column}
-    .ntu-acc-row{display:grid;grid-template-columns:minmax(150px,1.5fr) 92px 104px minmax(300px,1.8fr);gap:10px;align-items:center;
+    .ntu-acc-row{display:grid;grid-template-columns:minmax(150px,1.5fr) 92px minmax(300px,2.4fr);gap:10px;align-items:center;
       padding:12px;border-bottom:1px solid rgba(255,255,255,.06)}
     .ntu-acc-row[data-off="1"]{opacity:.55}
     .ntu-acc-id{display:flex;align-items:center;gap:10px;min-width:0}
@@ -984,7 +941,6 @@ def token_utils_script():
       A.states = A.states || {};
       A.pageSize = 8;
       A.STATUS = [['online','Online'],['idle','Idle'],['dnd','DND']];
-      A.PLATFORMS = [['android','Android'],['ios','iOS'],['desktop','Desktop'],['web','Web'],['xbox','Xbox'],['playstation','PlayStation'],['vr','VR']];
       A.COLORS = { online:'#23a55a', idle:'#f0b232', dnd:'#f23f43', offline:'#8a8f98' };
 
       A.update = function(pagerId, rows){
@@ -1095,19 +1051,11 @@ def token_utils_script():
           else tlabel.textContent = item.conn || 'Offline';
           tag.appendChild(tdot); tag.appendChild(tlabel);
 
-          // platform label
-          var plat = document.createElement('div');
-          plat.className = 'ntu-plat';
-          plat.textContent = item.platform_label || 'Desktop';
-
           // controls
           var ctrls = document.createElement('div');
           ctrls.className = 'ntu-ctrls';
           var statusSel = A.mkSelect(A.STATUS, item.status || 'online', function(){
             A.rowAction(pagerId, item.id, 'status', this.value);
-          });
-          var platSel = A.mkSelect(A.PLATFORMS, item.platform || 'desktop', function(){
-            A.rowAction(pagerId, item.id, 'platform', this.value);
           });
           var setBtn = document.createElement('button');
           setBtn.type = 'button'; setBtn.className = 'ntu-btn'; setBtn.textContent = 'Set Status';
@@ -1118,7 +1066,7 @@ def token_utils_script():
           toggleBtn.textContent = item.enabled ? 'Disable' : 'Enable';
           toggleBtn.disabled = (item.valid === false) && !item.enabled;
           toggleBtn.addEventListener('click', function(e){ e.stopPropagation(); A.rowAction(pagerId, item.id, 'toggle', ''); });
-          ctrls.appendChild(statusSel); ctrls.appendChild(platSel); ctrls.appendChild(setBtn); ctrls.appendChild(toggleBtn);
+          ctrls.appendChild(statusSel); ctrls.appendChild(setBtn); ctrls.appendChild(toggleBtn);
 
           // menu (small, sits next to Enable/Disable)
           var menuBtn = document.createElement('button');
@@ -1127,7 +1075,7 @@ def token_utils_script():
           menuBtn.addEventListener('click', function(e){ e.stopPropagation(); A.rowAction(pagerId, item.id, 'info', ''); });
           ctrls.appendChild(menuBtn);
 
-          row.appendChild(ident); row.appendChild(tag); row.appendChild(plat); row.appendChild(ctrls);
+          row.appendChild(ident); row.appendChild(tag); row.appendChild(ctrls);
           body.appendChild(row);
         });
       };
@@ -1306,7 +1254,7 @@ def token_utils_script():
     class Hero:
         _init_params = ["self", "version"]
 
-        def __init__(self, version="0.0.1"):
+        def __init__(self, version="0.0.2"):
             self.html = """
                 <div class="ntu ntu-hero">
                     <div class="ntu-hero-top">
@@ -1352,7 +1300,7 @@ def token_utils_script():
                     </div>
                     <button type="button" data-ntu-action-proxy onclick="${on_action}" style="display:none;"></button>
                     <div class="ntu-acc-head">
-                        <span>Account</span><span>Status</span><span>Platform</span><span>Controls</span>
+                        <span>Account</span><span>Status</span><span>Controls</span>
                     </div>
                     <div class="ntu-acc-rows" data-ntu-rows></div>
                 </div>
@@ -1459,12 +1407,12 @@ def token_utils_script():
     class AccountInfoModal:
         _init_params = [
             "self", "popup_id", "account_id", "token", "username", "display_name",
-            "user_id", "status_label", "platform_label", "avatar_url", "created",
+            "user_id", "status_label", "avatar_url", "created",
         ]
 
         def __init__(self, popup_id=None, account_id=None, token=None, username=None,
                      display_name=None, user_id=None, status_label=None,
-                     platform_label=None, avatar_url=None, created=None):
+                     avatar_url=None, created=None):
             self.html = """
                 <div style="position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;padding:14px;background:rgba(0,0,0,.72);backdrop-filter:blur(5px);">
                     <div class="ntu-modal">
@@ -1478,7 +1426,6 @@ def token_utils_script():
                         <div class="ntu-info-grid">
                             <div class="ntu-info-item"><span>User ID</span><span>${data.user_id}</span></div>
                             <div class="ntu-info-item"><span>Status</span><span>${data.status_label}</span></div>
-                            <div class="ntu-info-item"><span>Platform</span><span>${data.platform_label}</span></div>
                             <div class="ntu-info-item"><span>Added</span><span>${data.created}</span></div>
                         </div>
                         <div class="ntu-modal-err" data-ntu-err></div>
@@ -1569,8 +1516,8 @@ def token_utils_script():
 
     class AccountSession:
         """One Discord gateway session that keeps an account online with a chosen
-        status and spoofed platform. Adapted from VC Manager's gateway client,
-        trimmed to presence only (no voice)."""
+        presence status. Adapted from VC Manager's gateway client, trimmed to
+        presence only (no voice)."""
 
         def __init__(self, token, record):
             record = record if isinstance(record, dict) else {}
@@ -1580,10 +1527,6 @@ def token_utils_script():
             self.status = str(record.get("status") or "online")
             if self.status not in STATUS_LABELS:
                 self.status = "online"
-            self.platform = str(record.get("platform") or "desktop")
-            if self.platform not in PLATFORM_PROPERTIES:
-                self.platform = "desktop"
-            self.device_vendor_id = str(record.get("device_vendor_id") or uuid.uuid4())
             self.user_id = str(record.get("user_id") or "") or None
             self.username = str(record.get("username") or "")
             self.display_name = str(record.get("display_name") or record.get("name") or "")
@@ -1684,7 +1627,7 @@ def token_utils_script():
             except (TypeError, ValueError):
                 return "wss://gateway.discord.gg"
 
-        # ---- presence / platform ----
+        # ---- presence ----
         def _presence_payload(self, status=None):
             status_value = status or self.status
             return {
@@ -1705,19 +1648,6 @@ def token_utils_script():
                     print(f"{LOG_PREFIX} Could not update presence for {self.name}: {error}", type_="ERROR")
             return False
 
-        async def apply_platform(self, platform):
-            """Re-identify with new platform properties by reopening the session."""
-            self.platform = platform if platform in PLATFORM_PROPERTIES else "desktop"
-            self._clear_gateway_session()
-            self._retry_delay = 1
-            if self.ws and not self.ws.closed:
-                try:
-                    await self.ws.close(code=1000, message=b"platform change")
-                except Exception as error:
-                    print(f"{LOG_PREFIX} Could not restart {self.name} for platform change: {error}", type_="ERROR")
-            else:
-                self._schedule_reconnect(0)
-
         def _mark_invalid(self):
             update_saved_token(self.record_id, valid=False)
             _ui_refresh()
@@ -1736,8 +1666,7 @@ def token_utils_script():
                 username=self.username,
                 display_name=self.display_name,
                 avatar_url=self.avatar_url,
-                device_vendor_id=self.device_vendor_id,
-            )
+                            )
             self._set_conn("Ready")
 
         # ---- gateway handshake ----
@@ -1753,7 +1682,7 @@ def token_utils_script():
                     "d": {
                         "token": self.token,
                         "capabilities": 16381,
-                        "properties": build_identify_properties(self.platform, self.device_vendor_id),
+                        "properties": build_identify_properties(),
                         "presence": self._presence_payload(),
                         "compress": False,
                     },
@@ -1899,7 +1828,7 @@ def token_utils_script():
                                 autoclose=True,
                                 autoping=True,
                                 max_msg_size=0,
-                                headers={"User-Agent": get_client_profile(self.platform).get("_user_agent", "Mozilla/5.0")},
+                                headers={"User-Agent": DESKTOP_USER_AGENT},
                             ),
                             timeout=20,
                         )
@@ -2315,7 +2244,7 @@ def token_utils_script():
             display_name=html_escape(str(record.get("display_name") or record.get("name") or "Account")),
             user_id=html_escape(str(record.get("user_id") or "-")),
             status_label=STATUS_LABELS.get(status, "Online"),
-            platform_label=html_escape(PLATFORM_LABELS.get(record.get("platform", "desktop"), "Desktop")),
+
             avatar_url=html_escape(str(record.get("avatar_url") or avatar_url_for(record.get("user_id"), None))),
             created=html_escape(_format_created(record.get("created_at"))),
         )
@@ -2334,12 +2263,6 @@ def token_utils_script():
             if session is not None:
                 session.status = new_status
                 await session.send_presence()
-            _ui_refresh()
-        elif action == "platform":
-            new_platform = value if value in PLATFORM_PROPERTIES else str(record.get("platform") or "desktop")
-            update_saved_token(tid, platform=new_platform)
-            if session is not None:
-                await session.apply_platform(new_platform)
             _ui_refresh()
         elif action == "toggle":
             enabled = not bool(record.get("enabled", True))
@@ -2417,15 +2340,12 @@ def token_utils_script():
             else:
                 online = False
                 conn = "Disabled" if not enabled else ("Invalid" if not valid else "Offline")
-            platform = str(item.get("platform") or "desktop")
             rows.append({
                 "id": tid,
                 "avatar_url": str(item.get("avatar_url") or avatar_url_for(item.get("user_id"), None)),
                 "display_name": str(item.get("display_name") or item.get("name") or item.get("username") or "Account"),
                 "username": str(item.get("username") or ""),
                 "status": str(item.get("status") or "online"),
-                "platform": platform,
-                "platform_label": PLATFORM_LABELS.get(platform, "Desktop"),
                 "enabled": enabled,
                 "valid": valid,
                 "online": online,
@@ -2456,8 +2376,8 @@ def token_utils_script():
     def status_items():
         return [{"id": key, "title": STATUS_LABELS[key]} for key in STATUS_ORDER]
 
-    def platform_items():
-        return [{"id": key, "title": PLATFORM_LABELS[key]} for key in PLATFORM_ORDER]
+    def status_items():
+        return [{"id": key, "title": STATUS_LABELS[key]} for key in STATUS_ORDER]
 
     # ---------- CARD 1: title / hero ----------
     hero_card = new_card(gap=3)
@@ -2622,34 +2542,23 @@ def token_utils_script():
 
     # ---------- CARD 3: accounts table ----------
     accounts_card = new_card(gap=4)
-    accounts_card.create_ui_element(UI.Section, title="Accounts", subtitle="Set a status and platform per account, or apply to all.", subkey="")
+    accounts_card.create_ui_element(UI.Section, title="Accounts", subtitle="Set a status per account, or apply to all.", subkey="")
 
-    apply_pending = {"status": "online", "platform": "desktop"}
+    apply_pending = {"status": "online"}
     status_all = accounts_card.create_ui_element(
         UI.Select, label="Status (all)", items=status_items(),
         selected_items=["online"], mode="single", full_width=True,
     )
-    platform_all = accounts_card.create_ui_element(
-        UI.Select, label="Platform (all)", items=platform_items(),
-        selected_items=["desktop"], mode="single", full_width=True,
-    )
-    apply_all_button = accounts_card.create_ui_element(UI.Button, label="Apply to all", color="primary", variant="bordered", full_width=True)
-    set_status_all_button = accounts_card.create_ui_element(UI.Button, label="Set Status", color="default", variant="bordered", full_width=True)
+    set_status_all_button = accounts_card.create_ui_element(UI.Button, label="Set Status (all)", color="primary", variant="bordered", full_width=True)
 
     def on_status_all(selected):
         choice = (selected or ["online"])[0]
         apply_pending["status"] = choice if choice in STATUS_LABELS else "online"
 
-    def on_platform_all(selected):
-        choice = (selected or ["desktop"])[0]
-        apply_pending["platform"] = choice if choice in PLATFORM_PROPERTIES else "desktop"
-
     status_all.onChange = on_status_all
-    platform_all.onChange = on_platform_all
 
     async def on_set_status_all():
-        """Push the chosen status to every live session now (presence op 3),
-        without touching platforms."""
+        """Push the chosen status to every account now (presence op 3)."""
         if set_status_all_button.loading:
             return
         set_status_all_button.loading = True
@@ -2673,35 +2582,6 @@ def token_utils_script():
             set_status_all_button.loading = False
 
     set_status_all_button.onClick = on_set_status_all
-
-    async def on_apply_all():
-        if apply_all_button.loading:
-            return
-        apply_all_button.loading = True
-        try:
-            new_status = apply_pending["status"]
-            new_platform = apply_pending["platform"]
-            data = load_tokens()
-            for item in data.get("tokens", []):
-                tid = str(item.get("id") or "")
-                update_saved_token(tid, status=new_status, platform=new_platform)
-                session = sessions.get(tid)
-                if session is not None:
-                    session.status = new_status
-                    if session.platform != new_platform:
-                        await session.apply_platform(new_platform)
-                    else:
-                        await session.send_presence()
-            _ui_refresh()
-            tab.toast(
-                "Applied",
-                f"All accounts set to {STATUS_LABELS[new_status]} on {PLATFORM_LABELS[new_platform]}.",
-                "SUCCESS",
-            )
-        finally:
-            apply_all_button.loading = False
-
-    apply_all_button.onClick = on_apply_all
 
     accounts_card.create_ui_element(UI.AccountsPager, pager_id=ACCOUNTS_PAGER_ID, on_action=handle_row_action)
 
