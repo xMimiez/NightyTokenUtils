@@ -1558,6 +1558,7 @@ def token_utils_script():
 
             self._closing = False
             self._starting = False
+            self._parking = False
             self._reconnect_attempts = 0
             self._retry_delay = None
             self._resume_on_hello = False
@@ -1965,29 +1966,37 @@ def token_utils_script():
                             await gateway_ws.close()
                     elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSE):
                         close_code = getattr(gateway_ws, "close_code", None)
+                        parking = self._parking
                         status, message, should_reconnect, retry_delay = self._close_info(close_code)
                         code_value = self._normalise_close_code(close_code)
-                        if code_value in (4007, 4009, 4000):
+                        if not parking and code_value in (4007, 4009, 4000):
                             self._clear_gateway_session()
-                        if code_value == 4004:
+                        if not parking and code_value == 4004:
                             self._mark_invalid()
                         if not should_reconnect:
                             self._terminal_failure = True
                         self._retry_delay = retry_delay
+                        if parking:
+                            # park() owns the final state; the loop must not
+                            # flip the row to Reconnecting or reschedule.
+                            break
                         if close_code or not self._closing:
                             self._set_conn(status, message)
                         break
                     elif msg.type == aiohttp.WSMsgType.ERROR:
                         close_code = getattr(gateway_ws, "close_code", None)
+                        parking = self._parking
                         code_value = self._normalise_close_code(close_code)
                         status, message, should_reconnect, retry_delay = self._close_info(close_code)
-                        if code_value in (4007, 4009, 4000):
+                        if not parking and code_value in (4007, 4009, 4000):
                             self._clear_gateway_session()
-                        if code_value == 4004:
+                        if not parking and code_value == 4004:
                             self._mark_invalid()
                         if not should_reconnect:
                             self._terminal_failure = True
                         self._retry_delay = retry_delay
+                        if parking:
+                            break
                         exception = gateway_ws.exception()
                         if exception and not self._closing:
                             print(f"{LOG_PREFIX} {self.name} gateway transport error: {type(exception).__name__}: {exception}", type_="ERROR")
@@ -2018,7 +2027,7 @@ def token_utils_script():
                 if self.ws is gateway_ws:
                     self._cancel_login_timeout()
                 _ui_refresh()
-                if is_current_generation and not self._closing and should_reconnect and not self._terminal_failure:
+                if is_current_generation and not self._closing and not self._parking and should_reconnect and not self._terminal_failure:
                     self._reconnect_attempts += 1
                     delay = self._retry_delay or min(5 * (2 ** min(self._reconnect_attempts - 1, 5)), 300)
                     delay += random.uniform(0.0, min(5.0, delay * 0.15))
@@ -2027,6 +2036,7 @@ def token_utils_script():
 
     async def close(self):
         self._closing = True
+        self._parking = True
         for task in (self.heartbeat_task, self.listener_task, self.reconnect_task, self.watchdog_task, self.login_timeout_task):
             if task and not task.done():
                 task.cancel()
@@ -2039,42 +2049,45 @@ def token_utils_script():
             await self.http_session.close()
         self.http_session = None
         self.conn_status = "Closed"
+        self._parking = False
 
-    async def park(self):
-        """Close the socket but keep session_id/sequence for a future RESUME.
+        async def park(self):
+            """Close the socket but keep session_id/sequence for a future RESUME.
 
-        Used when an account is disabled: the row goes offline, but
-        re-enabling resumes the gateway session (op 6) instead of
-        re-identifying, which Discord's anti-abuse punishes."""
-        self._closing = True
-        self._cancel_login_timeout()
-        for task in (self.heartbeat_task, self.listener_task, self.reconnect_task, self.watchdog_task):
-            if task and not task.done():
-                task.cancel()
-        if self.ws and not self.ws.closed:
-            try:
-                await self.ws.close(code=4000, message=b"parked")
-            except Exception as error:
-                print(f"{LOG_PREFIX} Could not park gateway for {self.name}: {error}", type_="ERROR")
-        self.ws = None
-        if self.http_session and not self.http_session.closed:
-            await self.http_session.close()
-        self.http_session = None
-        self._resume_on_hello = bool(self.session_id and self.sequence is not None)
-        self.conn_status = "Disabled"
-        self._reconnect_attempts = 0
-        self._retry_delay = None
-        _ui_refresh()
+            Used when an account is disabled: the row goes offline, but
+            re-enabling resumes the gateway session (op 6) instead of
+            re-identifying, which Discord's anti-abuse punishes."""
+            self._closing = True
+            self._parking = True
+            self._cancel_login_timeout()
+            for task in (self.heartbeat_task, self.listener_task, self.reconnect_task, self.watchdog_task):
+                if task and not task.done():
+                    task.cancel()
+            if self.ws and not self.ws.closed:
+                try:
+                    await self.ws.close(code=4000, message=b"parked")
+                except Exception as error:
+                    print(f"{LOG_PREFIX} Could not park gateway for {self.name}: {error}", type_="ERROR")
+            self.ws = None
+            if self.http_session and not self.http_session.closed:
+                await self.http_session.close()
+            self.http_session = None
+            self._resume_on_hello = bool(self.session_id and self.sequence is not None)
+            self.conn_status = "Disabled"
+            self._reconnect_attempts = 0
+            self._retry_delay = None
+            self._parking = False
+            _ui_refresh()
 
-    def wake(self):
-        """Re-enable after park(): resume the stored gateway session."""
-        self._closing = False
-        self._terminal_failure = False
-        self._starting = False
-        self._reconnect_attempts = 0
-        self._retry_delay = None
-        self._resume_on_hello = bool(self.session_id and self.sequence is not None)
-        safe_create_task(self.start_gateway())
+        def wake(self):
+            """Re-enable after park(): resume the stored gateway session."""
+            self._closing = False
+            self._terminal_failure = False
+            self._starting = False
+            self._reconnect_attempts = 0
+            self._retry_delay = None
+            self._resume_on_hello = bool(self.session_id and self.sequence is not None)
+            safe_create_task(self.start_gateway())
 
     # ==================== SESSION MANAGEMENT ====================
     def start_session(record):
@@ -2337,7 +2350,7 @@ def token_utils_script():
             update_saved_token(tid, enabled=enabled)
             if enabled:
                 session = sessions.get(tid)
-                if session is not None and session.session_id:
+                if session is not None and session.session_id and not session._terminal_failure:
                     # Parked earlier: RESUME instead of a fresh IDENTIFY so
                     # Discord's anti-abuse does not invalidate the token.
                     session.wake()
