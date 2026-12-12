@@ -825,10 +825,10 @@ def token_utils_script():
     .ntu-acc-nav{width:24px;height:26px;display:inline-flex;align-items:center;justify-content:center;border:1px solid rgba(255,255,255,.14);
       background:rgba(255,255,255,.05);border-radius:7px;cursor:pointer;font-size:16px;line-height:1;color:inherit}
     .ntu-acc-nav:disabled{opacity:.4;cursor:not-allowed}
-    .ntu-acc-head{display:grid;grid-template-columns:minmax(150px,1.5fr) 92px 104px minmax(300px,1.8fr) 46px;gap:10px;
+    .ntu-acc-head{display:grid;grid-template-columns:minmax(150px,1.5fr) 92px 104px minmax(300px,1.8fr);gap:10px;
       padding:10px 12px;margin-top:34px;background:rgba(255,255,255,.06);border-radius:9px;font-size:11px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;color:#94a3b8}
     .ntu-acc-rows{display:flex;flex-direction:column}
-    .ntu-acc-row{display:grid;grid-template-columns:minmax(150px,1.5fr) 92px 104px minmax(300px,1.8fr) 46px;gap:10px;align-items:center;
+    .ntu-acc-row{display:grid;grid-template-columns:minmax(150px,1.5fr) 92px 104px minmax(300px,1.8fr);gap:10px;align-items:center;
       padding:12px;border-bottom:1px solid rgba(255,255,255,.06)}
     .ntu-acc-row[data-off="1"]{opacity:.55}
     .ntu-acc-id{display:flex;align-items:center;gap:10px;min-width:0}
@@ -848,7 +848,7 @@ def token_utils_script():
     .ntu-btn:hover{background:rgba(255,255,255,.1)}
     .ntu-btn-on{background:rgba(35,165,90,.22);border-color:rgba(35,165,90,.45)}
     .ntu-btn-off{background:rgba(242,63,67,.16);border-color:rgba(242,63,67,.4)}
-    .ntu-btn-menu{width:38px;padding:0;display:inline-flex;align-items:center;justify-content:center;font-size:18px}
+    .ntu-btn-menu{width:32px;height:32px;padding:0;display:inline-flex;align-items:center;justify-content:center;font-size:16px;flex:0 0 auto}
     .ntu-acc-empty{padding:26px;text-align:center;font-size:13px;color:#94a3b8;border:1px dashed rgba(255,255,255,.12);border-radius:10px;margin-top:4px}
     .ntu-ov{position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;padding:14px;
       background:rgba(0,0,0,.72);backdrop-filter:blur(5px)}
@@ -879,8 +879,6 @@ def token_utils_script():
       .ntu-acc-row{grid-template-columns:1fr 1fr;gap:10px 14px;margin-bottom:10px;border:1px solid rgba(255,255,255,.08);border-radius:12px}
       .ntu-acc-id{grid-column:1 / -1}
       .ntu-ctrls{grid-column:1 / -1}
-      .ntu-acc-menu-cell{grid-column:1 / -1}
-      .ntu-btn-menu{width:100%}
     }
     @media (max-width:480px){
       .ntu-acc-row{grid-template-columns:1fr}
@@ -1053,16 +1051,14 @@ def token_utils_script():
           toggleBtn.addEventListener('click', function(e){ e.stopPropagation(); A.rowAction(pagerId, item.id, 'toggle', ''); });
           ctrls.appendChild(statusSel); ctrls.appendChild(platSel); ctrls.appendChild(setBtn); ctrls.appendChild(toggleBtn);
 
-          // menu
-          var menuCell = document.createElement('div');
-          menuCell.className = 'ntu-acc-menu-cell';
+          // menu (small, sits next to Enable/Disable)
           var menuBtn = document.createElement('button');
           menuBtn.type = 'button'; menuBtn.className = 'ntu-btn ntu-btn-menu'; menuBtn.title = 'Account details';
           menuBtn.textContent = String.fromCharCode(8942);
           menuBtn.addEventListener('click', function(e){ e.stopPropagation(); A.rowAction(pagerId, item.id, 'info', ''); });
-          menuCell.appendChild(menuBtn);
+          ctrls.appendChild(menuBtn);
 
-          row.appendChild(ident); row.appendChild(tag); row.appendChild(plat); row.appendChild(ctrls); row.appendChild(menuCell);
+          row.appendChild(ident); row.appendChild(tag); row.appendChild(plat); row.appendChild(ctrls);
           body.appendChild(row);
         });
       };
@@ -1287,7 +1283,7 @@ def token_utils_script():
                     </div>
                     <button type="button" data-ntu-action-proxy onclick="${on_action}" style="display:none;"></button>
                     <div class="ntu-acc-head">
-                        <span>Account</span><span>Status</span><span>Platform</span><span>Controls</span><span>&#8942;</span>
+                        <span>Account</span><span>Status</span><span>Platform</span><span>Controls</span>
                     </div>
                     <div class="ntu-acc-rows" data-ntu-rows></div>
                 </div>
@@ -1532,6 +1528,7 @@ def token_utils_script():
             self.listener_task = None
             self.heartbeat_task = None
             self.reconnect_task = None
+            self.login_timeout_task = None
             self.watchdog_task = None
 
             self._closing = False
@@ -1647,6 +1644,12 @@ def token_utils_script():
             update_saved_token(self.record_id, valid=False)
             _ui_refresh()
 
+        def _cancel_login_timeout(self):
+            task = self.login_timeout_task
+            if task and not task.done():
+                task.cancel()
+            self.login_timeout_task = None
+
         def _mark_ready(self):
             update_saved_token(
                 self.record_id,
@@ -1665,16 +1668,40 @@ def token_utils_script():
                     "op": 6,
                     "d": {"token": self.token, "session_id": self.session_id, "seq": self.sequence},
                 })
-                return
-            await gateway_ws.send_json({
-                "op": 2,
-                "d": {
-                    "token": self.token,
-                    "capabilities": 16381,
-                    "properties": build_identify_properties(self.platform),
-                    "presence": self._presence_payload(),
-                },
-            })
+            else:
+                await gateway_ws.send_json({
+                    "op": 2,
+                    "d": {
+                        "token": self.token,
+                        "capabilities": 16381,
+                        "properties": build_identify_properties(self.platform),
+                        "presence": self._presence_payload(),
+                    },
+                })
+            self._start_login_timeout(gateway_ws)
+
+        def _start_login_timeout(self, gateway_ws):
+            """Discord sometimes accepts the websocket but never answers IDENTIFY
+            or RESUME, leaving the row stuck on "Connecting". If no READY/RESUMED
+            lands within 25 seconds of the login being sent, close the socket so
+            the normal reconnect path takes over."""
+            async def login_timeout():
+                await asyncio.sleep(25)
+                if self.ws is gateway_ws and not gateway_ws.closed and not self._closing:
+                    if not self.online:
+                        self._set_conn(
+                            "Reconnecting",
+                            "Discord did not finish signing this account in. Opening a fresh connection.",
+                        )
+                        try:
+                            await gateway_ws.close(code=4000, message=b"Login timeout")
+                        except Exception:
+                            pass
+
+            old = self.login_timeout_task
+            if old and not old.done():
+                old.cancel()
+            self.login_timeout_task = safe_create_task(login_timeout())
 
         def _schedule_reconnect(self, delay=None):
             if self._closing or self._terminal_failure:
@@ -1705,10 +1732,28 @@ def token_utils_script():
                 return existing
 
             async def gateway_watchdog():
+                connecting_since = None
                 while not self._closing and not self._terminal_failure:
                     await asyncio.sleep(20)
                     if self._closing or self._terminal_failure:
                         return
+                    if self.conn_status == "Connecting":
+                        connecting_since = connecting_since or time.monotonic()
+                        if time.monotonic() - connecting_since > 60:
+                            connecting_since = None
+                            self._set_conn(
+                                "Reconnecting",
+                                "This account stayed on Connecting for too long. Opening a fresh connection.",
+                            )
+                            stale_ws = self.ws
+                            if stale_ws and not stale_ws.closed:
+                                try:
+                                    await stale_ws.close(code=4000, message=b"Connecting watchdog")
+                                except Exception:
+                                    pass
+                            continue
+                    else:
+                        connecting_since = None
                     if not self._gateway_transport_alive():
                         stale_ws = self.ws
                         if stale_ws and not stale_ws.closed:
@@ -1860,6 +1905,7 @@ def token_utils_script():
                         elif op == 11:
                             self._heartbeat_acknowledged = True
                         elif t == "READY":
+                            self._cancel_login_timeout()
                             self.session_id = d.get("session_id")
                             resume_url = str(d.get("resume_gateway_url") or "").strip()
                             if resume_url:
@@ -1873,6 +1919,7 @@ def token_utils_script():
                             self._mark_ready()
                             await self.send_presence()
                         elif t == "RESUMED":
+                            self._cancel_login_timeout()
                             self._reconnect_attempts = 0
                             self._set_conn("Ready")
                             await self.send_presence()
@@ -1937,6 +1984,8 @@ def token_utils_script():
                     gateway_heartbeat_task.cancel()
                 if self.heartbeat_task is gateway_heartbeat_task:
                     self.heartbeat_task = None
+                if self.ws is gateway_ws:
+                    self._cancel_login_timeout()
                 _ui_refresh()
                 if is_current_generation and not self._closing and should_reconnect and not self._terminal_failure:
                     self._reconnect_attempts += 1
@@ -1947,7 +1996,7 @@ def token_utils_script():
 
         async def close(self):
             self._closing = True
-            for task in (self.heartbeat_task, self.listener_task, self.reconnect_task, self.watchdog_task):
+            for task in (self.heartbeat_task, self.listener_task, self.reconnect_task, self.watchdog_task, self.login_timeout_task):
                 if task and not task.done():
                     task.cancel()
             if self.ws and not self.ws.closed:
