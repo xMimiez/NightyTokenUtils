@@ -1,6 +1,22 @@
-# Token Utils V0.0.3 - multi-account session/presence manager for Nighty
+# Token Utils V0.0.4 - multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
 
+# --- V0.0.4 ---
+# - Fix: adding a token no longer kills it. The add flows used to verify the
+#   token with GET /users/@me and then IDENTIFY on the gateway a moment later;
+#   two authentications back to back trip Discord's anti-abuse. Adding now
+#   only checks the token's format (user id decoded from its first segment)
+#   and the gateway IDENTIFY itself is the verification. READY fills in the
+#   real username, display name and avatar. Refresh no longer calls the REST
+#   API either; it re-syncs rows and reconnects dropped sessions.
+# - Fix: deleting an account works on the first tap. The record is removed
+#   from the JSON first and the session closes in the background. Also fixed
+#   AccountSession.close() being indented outside the class (which hid
+#   close/park/wake from the session object).
+# - Fix: dead tokens no longer reconnect forever. A 401/403 gateway handshake
+#   marks the token invalid, and three login timeouts in a row (Discord never
+#   answers IDENTIFY/RESUME) do the same.
+#
 # --- V0.0.3 ---
 # - Fix: tokens dying after disable/re-enable. Disabling now parks the
 #   session (socket closed, session_id/sequence kept) and re-enabling
@@ -74,7 +90,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.3"
+    SCRIPT_VERSION = "0.0.4"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -343,65 +359,54 @@ def token_utils_script():
             item.update(changes)
             return save_tokens(data)
 
-    def build_record(token, verified):
-        """Build a fresh token record from verify_token() output."""
-        user_id = str(verified.get("user_id") or "")
-        username = str(verified.get("username") or "user")
-        global_name = str(verified.get("global_name") or "") or username
-        avatar_hash = verified.get("avatar")
+    # ==================== TOKEN SYNTAX CHECK ====================
+    # No REST verification. Calling GET /users/@me and then IDENTIFYing on the
+    # gateway a second later is two authentications back to back, which
+    # Discord's anti-abuse punishes by invalidating the token. The gateway
+    # IDENTIFY is the verification: a bad token closes with 4004 (or a 401
+    # handshake / repeated login timeouts) and is marked invalid.
+    def token_user_id(token):
+        """User id decoded from the token's first segment, or "" if the token
+        is not shaped like a Discord user token. Pure syntax check."""
+        parts = str(token or "").strip().split(".")
+        if len(parts) != 3 or not all(parts):
+            return ""
+        first = parts[0]
+        if not 17 <= len(first) <= 25:
+            return ""
+        padded = first + "=" * (-len(first) % 4)
+        for decode in (
+            lambda value: base64.b64decode(value, validate=True),
+            base64.urlsafe_b64decode,
+        ):
+            try:
+                text = decode(padded).decode("ascii")
+            except (ValueError, TypeError):
+                continue
+            if text.isdigit():
+                try:
+                    return str(int(text))
+                except ValueError:
+                    continue
+        return ""
+
+    def build_record(token):
+        """Build a fresh token record from the token alone. Username, display
+        name and avatar are placeholders until READY fills them in."""
+        user_id = token_user_id(token)
         return {
             "id": uuid.uuid4().hex,
             "token": str(token),
-            "name": global_name,
+            "name": "Account",
             "valid": True,
             "enabled": True,
             "status": "online",
             "user_id": user_id,
-            "username": username,
-            "display_name": global_name,
-            "avatar_url": avatar_url_for(user_id, avatar_hash),
+            "username": "Account",
+            "display_name": "Account",
+            "avatar_url": avatar_url_for(user_id, None),
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
-
-    # ==================== TOKEN VERIFICATION ====================
-    async def verify_token(token):
-        """GET /users/@me with full client headers (X-Super-Properties etc.),
-        the same way VC Manager verifies a token before opening a gateway."""
-        token = str(token or "").strip()
-        if not token:
-            return {"ok": False, "reason": "invalid"}
-        timeout = aiohttp.ClientTimeout(total=12)
-        headers = build_discord_rest_headers(token)
-        url = "https://discord.com/api/v10/users/@me"
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url, headers=headers, allow_redirects=False) as response:
-                    try:
-                        payload = await response.json(content_type=None)
-                    except Exception:
-                        payload = None
-                    payload = payload if isinstance(payload, dict) else {}
-                    if response.status == 200 and payload.get("id"):
-                        if payload.get("bot"):
-                            return {"ok": False, "reason": "bot"}
-                        return {
-                            "ok": True,
-                            "user_id": str(payload.get("id") or ""),
-                            "username": payload.get("username") or "",
-                            "global_name": payload.get("global_name") or "",
-                            "avatar": payload.get("avatar"),
-                        }
-                    if response.status == 401:
-                        return {"ok": False, "reason": "invalid"}
-                    if response.status == 403:
-                        return {"ok": False, "reason": "forbidden", "status": response.status}
-                    if response.status == 429:
-                        return {"ok": False, "reason": "ratelimited", "status": response.status}
-                    return {"ok": False, "reason": "rejected", "status": response.status}
-        except asyncio.TimeoutError:
-            return {"ok": False, "reason": "network"}
-        except (aiohttp.ClientError, OSError):
-            return {"ok": False, "reason": "network"}
 
     # ==================== CUI INTEGRATION CORE ====================
     # Copied from VC Manager's CUI layer and namespaced for Token Utils so it
@@ -1565,6 +1570,7 @@ def token_utils_script():
             self._gateway_generation = 0
             self._heartbeat_acknowledged = True
             self._terminal_failure = False
+            self._login_timeouts = 0
             self._last_logged_error = ""
 
             self.conn_status = "Idle"
@@ -1674,9 +1680,12 @@ def token_utils_script():
             self.login_timeout_task = None
 
         def _mark_ready(self):
+            # New accounts are saved with "Account" placeholders (no REST
+            # lookup); READY is where the real profile fields land on disk.
             update_saved_token(
                 self.record_id,
                 valid=True,
+                name=self.display_name or self.username or "Account",
                 user_id=self.user_id or "",
                 username=self.username,
                 display_name=self.display_name,
@@ -1716,10 +1725,21 @@ def token_utils_script():
                 await asyncio.sleep(25)
                 if self.ws is gateway_ws and not gateway_ws.closed and not self._closing:
                     if not self.online:
-                        self._set_conn(
-                            "Reconnecting",
-                            "Discord did not finish signing this account in. Opening a fresh connection.",
-                        )
+                        # READY/RESUMED reset this. A dead token that never
+                        # gets a 4004 still stops after three tries.
+                        self._login_timeouts += 1
+                        if self._login_timeouts >= 3:
+                            self._terminal_failure = True
+                            self._mark_invalid()
+                            self._set_conn(
+                                "Token rejected",
+                                "Discord never finished signing in - token marked invalid.",
+                            )
+                        else:
+                            self._set_conn(
+                                "Reconnecting",
+                                "Discord did not finish signing this account in. Opening a fresh connection.",
+                            )
                         try:
                             await gateway_ws.close(code=4000, message=b"Login timeout")
                         except Exception:
@@ -1795,6 +1815,13 @@ def token_utils_script():
             self.watchdog_task = safe_create_task(gateway_watchdog())
             return self.watchdog_task
 
+        @staticmethod
+        def _is_auth_handshake_error(error):
+            return (
+                isinstance(error, aiohttp.WSServerHandshakeError)
+                and getattr(error, "status", None) in (401, 403)
+            )
+
         async def start_gateway(self):
             if self._terminal_failure:
                 return False
@@ -1858,6 +1885,9 @@ def token_utils_script():
                             f"{type(error).__name__}: {error}",
                             type_="ERROR",
                         )
+                        if self._is_auth_handshake_error(error):
+                            # Unauthorized: another gateway host will not help.
+                            break
 
                 if self.ws is None:
                     raise connection_error or ConnectionError("Discord Gateway connection failed")
@@ -1873,7 +1903,17 @@ def token_utils_script():
                 return True
             except Exception as error:
                 print(f"{LOG_PREFIX} Gateway connect failed for {self.name}: {error}", type_="ERROR")
-                self._set_conn("Gateway failed", "Could not reach Discord. Check your connection, VPN, or firewall, then try again.")
+                if self._is_auth_handshake_error(error):
+                    # Dead token: mark it invalid and never reconnect.
+                    self._terminal_failure = True
+                    self._mark_invalid()
+                    self._set_conn(
+                        "Token rejected",
+                        f"Discord refused this token (HTTP {getattr(error, 'status', '')}). "
+                        "It was marked invalid and will not be retried.",
+                    )
+                else:
+                    self._set_conn("Gateway failed", "Could not reach Discord. Check your connection, VPN, or firewall, then try again.")
                 if self.http_session and not self.http_session.closed:
                     await self.http_session.close()
                 self.http_session = None
@@ -1947,12 +1987,15 @@ def token_utils_script():
                             self.username = str(user.get("username") or self.username)
                             self.display_name = str(user.get("global_name") or user.get("username") or self.display_name)
                             self.avatar_url = avatar_url_for(self.user_id, user.get("avatar"))
+                            self.name = self.display_name or self.username or self.name
                             self._reconnect_attempts = 0
+                            self._login_timeouts = 0
                             self._mark_ready()
                             await self.send_presence()
                         elif t == "RESUMED":
                             self._cancel_login_timeout()
                             self._reconnect_attempts = 0
+                            self._login_timeouts = 0
                             self._set_conn("Ready")
                             await self.send_presence()
                         elif op == 7:
@@ -1965,6 +2008,11 @@ def token_utils_script():
                             self._set_conn("Reconnecting")
                             await gateway_ws.close()
                     elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSE):
+                        if self._terminal_failure:
+                            # Already marked dead (e.g. login-timeout limit):
+                            # keep the "Token rejected" row and stop here.
+                            should_reconnect = False
+                            break
                         close_code = getattr(gateway_ws, "close_code", None)
                         parking = self._parking
                         status, message, should_reconnect, retry_delay = self._close_info(close_code)
@@ -1984,6 +2032,9 @@ def token_utils_script():
                             self._set_conn(status, message)
                         break
                     elif msg.type == aiohttp.WSMsgType.ERROR:
+                        if self._terminal_failure:
+                            should_reconnect = False
+                            break
                         close_code = getattr(gateway_ws, "close_code", None)
                         parking = self._parking
                         code_value = self._normalise_close_code(close_code)
@@ -2034,22 +2085,22 @@ def token_utils_script():
                     self._retry_delay = None
                     self._schedule_reconnect(delay)
 
-    async def close(self):
-        self._closing = True
-        self._parking = True
-        for task in (self.heartbeat_task, self.listener_task, self.reconnect_task, self.watchdog_task, self.login_timeout_task):
-            if task and not task.done():
-                task.cancel()
-        if self.ws and not self.ws.closed:
-            try:
-                await self.ws.close(code=1000, message=b"closing")
-            except Exception as error:
-                print(f"{LOG_PREFIX} Could not close gateway for {self.name}: {error}", type_="ERROR")
-        if self.http_session and not self.http_session.closed:
-            await self.http_session.close()
-        self.http_session = None
-        self.conn_status = "Closed"
-        self._parking = False
+        async def close(self):
+            self._closing = True
+            self._parking = True
+            for task in (self.heartbeat_task, self.listener_task, self.reconnect_task, self.watchdog_task, self.login_timeout_task):
+                if task and not task.done():
+                    task.cancel()
+            if self.ws and not self.ws.closed:
+                try:
+                    await self.ws.close(code=1000, message=b"closing")
+                except Exception as error:
+                    print(f"{LOG_PREFIX} Could not close gateway for {self.name}: {error}", type_="ERROR")
+            if self.http_session and not self.http_session.closed:
+                await self.http_session.close()
+            self.http_session = None
+            self.conn_status = "Closed"
+            self._parking = False
 
         async def park(self):
             """Close the socket but keep session_id/sequence for a future RESUME.
@@ -2178,37 +2229,38 @@ def token_utils_script():
             _popup_error(popup_id, "That does not look like a Discord token.")
             tab.toast("Invalid token", "Paste a full Discord token.", "ERROR")
             return
-        data = load_tokens()
-        if any(str(item.get("token") or "") == token for item in data.get("tokens", [])):
-            _close_popup(popup_id)
-            tab.toast("Already added", "That token is already in the list.", "INFO")
+        # Syntax check only: no REST call before IDENTIFY (see token_user_id).
+        user_id = token_user_id(token)
+        if not user_id:
+            _popup_error(popup_id, "That does not look like a Discord token.")
+            tab.toast("Invalid token", "That is not a valid Discord token format.", "ERROR")
             return
-        result = await verify_token(token)
-        if not result or not result.get("ok"):
-            reason = (result or {}).get("reason", "network")
-            if reason == "invalid":
-                title, detail = "Invalid token", "Discord rejected this token."
-            elif reason == "network":
-                title, detail = "Network error", "Could not reach Discord. Check your connection and try again."
-            else:
-                title, detail = "Token rejected", "Discord would not accept this token right now."
-            _popup_error(popup_id, detail)
-            tab.toast(title, detail, "ERROR")
-            return
-        user_id = result.get("user_id") or ""
-        username = result.get("username") or "account"
-        if user_id and any(str(item.get("user_id") or "") == user_id for item in data.get("tokens", [])):
-            _close_popup(popup_id)
-            tab.toast("Already added", f"@{username} is already in the list.", "INFO")
-            return
-        record = build_record(token, result)
+        outcome = "added"
+        record = None
         with file_lock:
             data = load_tokens()
-            data.setdefault("tokens", []).append(record)
-            save_tokens(data)
+            tokens = data.setdefault("tokens", [])
+            if any(str(item.get("token") or "") == token for item in tokens):
+                outcome = "duplicate"
+            elif any(str(item.get("user_id") or "") == user_id for item in tokens):
+                outcome = "duplicate"
+            else:
+                record = build_record(token)
+                tokens.append(record)
+                if not save_tokens(data):
+                    outcome = "save_failed"
+        if outcome == "duplicate":
+            _close_popup(popup_id)
+            tab.toast("Already added", "That account is already in the list.", "INFO")
+            return
+        if outcome == "save_failed":
+            _popup_error(popup_id, "Could not save the token file. Try again.")
+            tab.toast("Not saved", "Could not save the token file. Try again.", "ERROR")
+            return
+        # The gateway IDENTIFY verifies the token; READY fills in the profile.
         start_session(record)
         _close_popup(popup_id)
-        tab.toast("Account added", f"@{username} is online.", "SUCCESS")
+        tab.toast("Account queued", "Going online. The row updates once Discord signs it in.", "SUCCESS")
         _ui_refresh()
 
     async def _do_add_multi(popup_id, text):
@@ -2236,55 +2288,75 @@ def token_utils_script():
             if len(token) < 30 or token in existing_tokens:
                 skipped += 1
                 continue
-            result = await verify_token(token)
-            if result and result.get("ok"):
-                user_id = result.get("user_id") or ""
-                if user_id and (user_id in existing_users or user_id in new_users):
-                    skipped += 1
-                    continue
-                record = build_record(token, result)
-                new_records.append(record)
-                if user_id:
-                    new_users.add(user_id)
-                existing_tokens.add(token)
-                added += 1
-            else:
+            # Syntax check only: no REST call before IDENTIFY.
+            user_id = token_user_id(token)
+            if not user_id or user_id in existing_users or user_id in new_users:
                 skipped += 1
-            await asyncio.sleep(0.2)
+                continue
+            new_records.append(build_record(token))
+            new_users.add(user_id)
+            existing_tokens.add(token)
+            added += 1
 
         if new_records:
             with file_lock:
                 data = load_tokens()
+                saved_tokens = {str(item.get("token") or "") for item in data.get("tokens", [])}
+                new_records = [record for record in new_records if record["token"] not in saved_tokens]
                 data.setdefault("tokens", []).extend(new_records)
-                save_tokens(data)
+                saved = save_tokens(data)
+            if not saved:
+                _popup_error(popup_id, "Could not save the token file. Try again.")
+                tab.toast("Not saved", "Could not save the token file. Try again.", "ERROR")
+                return
+            added = len(new_records)
+            skipped = total - added
+            # start_session staggers each IDENTIFY through the gateway slot lock.
             for record in new_records:
                 start_session(record)
         _close_popup(popup_id)
         tab.toast(
-            "Tokens checked",
-            f"Added {added}, skipped {skipped} invalid/duplicate.",
+            "Accounts queued" if added else "Nothing added",
+            f"Queued {added} account(s) to go online, skipped {skipped} invalid/duplicate.",
             "SUCCESS" if added else "INFO",
         )
         _ui_refresh()
 
+    async def _close_deleted_session(session):
+        """Background teardown for a deleted account: appear offline, then
+        fully close. Never awaited by the delete callback."""
+        try:
+            await session.send_presence("invisible")
+            await asyncio.sleep(0.2)
+        except Exception:
+            pass
+        try:
+            await session.close()
+        except Exception as error:
+            print(f"{LOG_PREFIX} Could not close deleted session {session.name}: {error}", type_="ERROR")
+
     async def _do_delete(popup_id, account_id):
         tid = str(account_id or "")
-        # Deleting must fully close and drop the session, not just park it.
-        session = sessions.pop(tid, None)
-        if session is not None:
-            try:
-                await session.send_presence("invisible")
-                await asyncio.sleep(0.2)
-            except Exception:
-                pass
-            await session.close()
+        # Remove the record from disk FIRST so no UI refresh during the slow
+        # socket teardown can bring the row back.
         removed = 0
+        saved = True
         with file_lock:
             data = load_tokens()
             before = len(data.get("tokens", []))
             data["tokens"] = [item for item in data.get("tokens", []) if str(item.get("id") or "") != tid]
             removed = before - len(data["tokens"])
-            save_tokens(data)
+            if removed:
+                saved = save_tokens(data)
+        if not saved:
+            _close_popup(popup_id)
+            tab.toast("Not removed", "Could not save the token file. Try again.", "ERROR")
+            return
+        # Deleting must fully close and drop the session, not just park it.
+        session = sessions.pop(tid, None)
+        if session is not None:
+            session._closing = True  # stop any reconnect right away
+            safe_create_task(_close_deleted_session(session))
         _close_popup(popup_id)
         if removed:
             tab.toast("Account removed", "The token was deleted.", "SUCCESS")
@@ -2593,28 +2665,32 @@ def token_utils_script():
     add_multi_button.onClick = open_multi_modal
 
     async def refresh_all():
+        """Re-sync rows from gateway state. No REST /users/@me calls: a second
+        authentication next to a live gateway session is what Discord's
+        anti-abuse punishes. READY keeps the profile fields up to date and the
+        gateway itself flags dead tokens."""
         checked = 0
+        reconnecting = 0
         data = load_tokens()
         for item in list(data.get("tokens", [])):
-            if not item.get("valid", True):
+            if not item.get("valid", True) or not item.get("enabled", True):
                 continue
-            result = await verify_token(item.get("token", ""))
-            if result and result.get("ok"):
-                update_saved_token(
-                    str(item.get("id") or ""),
-                    valid=True,
-                    user_id=result.get("user_id") or "",
-                    username=result.get("username") or "",
-                    display_name=(result.get("global_name") or result.get("username") or item.get("display_name") or ""),
-                    avatar_url=avatar_url_for(result.get("user_id"), result.get("avatar")),
-                )
-            elif result and result.get("reason") == "invalid":
-                update_saved_token(str(item.get("id") or ""), valid=False)
-                await stop_session(str(item.get("id") or ""), offline=False)
+            tid = str(item.get("id") or "")
             checked += 1
-            await asyncio.sleep(0.2)
+            session = sessions.get(tid)
+            if session is None:
+                if start_session(item) is not None:
+                    reconnecting += 1
+            elif (
+                not session._terminal_failure
+                and not session._closing
+                and not session.online
+                and not session._gateway_transport_alive()
+            ):
+                if session._schedule_reconnect(0) is not None:
+                    reconnecting += 1
         _ui_refresh()
-        tab.toast("Refreshed", f"Re-checked {checked} valid token(s).", "SUCCESS")
+        tab.toast("Refreshed", f"Checked {checked} account(s), reconnecting {reconnecting}.", "SUCCESS")
 
     async def on_refresh():
         if refresh_button.loading:
