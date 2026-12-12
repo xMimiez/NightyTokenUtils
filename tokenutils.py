@@ -1,5 +1,11 @@
-# Token Utils V0.0.6 - multi-account session/presence manager for Nighty
+# Token Utils V0.0.7 - multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
+
+# --- V0.0.7 ---
+# - Status button now gives feedback: live op3 when online (toast "Status set"),
+#   saved-and-deferred when offline (applies via the next IDENTIFY/RESUME presence).
+# - Any 401/terminal gateway close (4004, 4010-4014) marks the token invalid
+#   immediately: no reconnect attempts, no retry loop, row shows Token rejected.
 
 # --- V0.0.6 ---
 # - Fix: tokens dying on add. The V0.0.4 theory (REST verify + IDENTIFY
@@ -108,7 +114,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.6"
+    SCRIPT_VERSION = "0.0.7"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -1676,10 +1682,12 @@ def token_utils_script():
         def _close_info(self, close_code):
             """(status, message, should_reconnect, retry_delay) for a close code."""
             code = self._normalise_close_code(close_code)
-            if code == 4004:
-                return ("Token rejected", "Discord rejected this token. It was marked invalid and will not be retried.", False, None)
-            if code in (4010, 4011, 4012, 4013, 4014):
-                return ("Gateway rejected", "Discord rejected the gateway configuration. Reload the updated script.", False, None)
+            if code in (4004, 4010, 4011, 4012, 4013, 4014):
+                # 4010-4014 are terminal protocol failures; treat like a dead token:
+                # mark invalid, never reconnect.
+                if code == 4004:
+                    return ("Token rejected", "Discord rejected this token (401). It was marked invalid and will not be retried.", False, None)
+                return ("Token rejected", "Discord rejected this account's gateway. It was marked invalid and will not be retried.", False, None)
             if code == 4008:
                 return ("Rate limited", "Discord rate-limited this account's gateway. Waiting before retrying.", True, 300)
             if code in (4007, 4009, 4000):
@@ -2090,7 +2098,7 @@ def token_utils_script():
                         code_value = self._normalise_close_code(close_code)
                         if not parking and code_value in (4007, 4009, 4000):
                             self._clear_gateway_session()
-                        if not parking and code_value == 4004:
+                        if not parking and code_value in (4004, 4010, 4011, 4012, 4013, 4014):
                             self._mark_invalid()
                         if not should_reconnect:
                             self._terminal_failure = True
@@ -2112,7 +2120,7 @@ def token_utils_script():
                         status, message, should_reconnect, retry_delay = self._close_info(close_code)
                         if not parking and code_value in (4007, 4009, 4000):
                             self._clear_gateway_session()
-                        if not parking and code_value == 4004:
+                        if not parking and code_value in (4004, 4010, 4011, 4012, 4013, 4014):
                             self._mark_invalid()
                         if not should_reconnect:
                             self._terminal_failure = True
@@ -2506,10 +2514,21 @@ def token_utils_script():
         if action in ("status", "set-status"):
             new_status = value if value in STATUS_LABELS else str(record.get("status") or "online")
             update_saved_token(tid, status=new_status)
+            applied = False
             if session is not None:
                 session.status = new_status
-                await session.send_presence()
+                if session.ws is not None and not session.ws.closed and session.online:
+                    applied = await session.send_presence()
+                else:
+                    # Offline/parked: the status rides in the next IDENTIFY/RESUME presence.
+                    session.status = new_status
             _ui_refresh()
+            if session is None:
+                tab.toast("Status saved", f"{STATUS_LABELS[new_status]} saved for this account.", "INFO")
+            elif applied:
+                tab.toast("Status set", f"{STATUS_LABELS[new_status]} is now live.", "SUCCESS")
+            else:
+                tab.toast("Status saved", f"{STATUS_LABELS[new_status]} saved. It goes live when the account is online.", "INFO")
         elif action == "toggle":
             enabled = not bool(record.get("enabled", True))
             update_saved_token(tid, enabled=enabled)
