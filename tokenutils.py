@@ -1,5 +1,14 @@
-# Token Utils V0.0.19 -multi-account session/presence manager for Nighty
+# Token Utils V0.0.20 -multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
+
+# --- V0.0.20 ---
+# - Updater version-verification before write (ported from VC Manager 5.3):
+#   "Update Now" refuses to write unless the downloaded SCRIPT_VERSION equals
+#   the version the update card announced ("Expected vX but GitHub served vY").
+# - Account metadata export to CSV (formula-injection escaped) / JSON: Export
+#   CSV / Export JSON buttons on the Token Management card (page 1) write
+#   tokenutils_export_YYYYMMDD-HHMMSS.csv/.json to scripts/json/. Never
+#   exports token values or session ids.
 
 # --- V0.0.19 ---
 # - Live Discord identity (ported from VC Manager): reads Nighty's own
@@ -257,6 +266,7 @@ def token_utils_script():
     # callbacks fired on worker threads.
     import asyncio
     import base64
+    import csv
     import inspect
     import json
     import os
@@ -272,7 +282,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.19"
+    SCRIPT_VERSION = "0.0.20"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
     # V0.0.19: API v9 (the version the real Discord clients use) for REST and
@@ -5271,6 +5281,10 @@ def token_utils_script():
     update_button = hero_card.create_ui_element(UI.Button, label="Dismiss", color="default", variant="bordered", full_width=True, visible=False)
     fallback_notices = {}
     pending_notices = set()
+    # V0.0.20: notice token -> version the update card announced. Kept apart
+    # from pending_notices (that set is emptied once the card renders), so
+    # "Update Now" can still verify the download against it.
+    notice_versions = {}
 
     def refresh_update_fallback():
         if fallback_notices:
@@ -5296,9 +5310,11 @@ def token_utils_script():
                 fallback_notices.pop(token, None)
                 refresh_update_fallback()
 
-    def show_update_notice(title, message):
+    def show_update_notice(title, message, expected_version=""):
         token = uuid.uuid4().hex
         pending_notices.add(token)
+        if expected_version:
+            notice_versions[token] = str(expected_version).strip()
         payload = json.dumps([title, message, PROJECT_URL, token])
         try:
             evaluate_js("""(([title, message, url, token]) => {
@@ -5470,8 +5486,10 @@ def token_utils_script():
                 continue
         return fallback
 
-    async def _apply_script_update():
+    async def _apply_script_update(expected_version=""):
         """Download, validate, compile, back up, atomically replace.
+        expected_version = the version the update card announced; the
+        download must carry exactly that version or nothing is written.
         Returns {"ok": bool, "message": str[, "version": str]}."""
         if runtime_state.get("update_inflight"):
             return {"ok": False, "message": "An update is already running."}
@@ -5503,6 +5521,9 @@ def token_utils_script():
             if not m_ver:
                 return {"ok": False, "message": "Could not read the version from the downloaded script. Update cancelled."}
             dl_ver = m_ver.group(1).strip()
+            # V0.0.20 (ported from VC Manager 5.3): verify before any write.
+            if expected_version and dl_ver != str(expected_version).strip():
+                return {"ok": False, "message": f"Expected v{expected_version} but GitHub served v{dl_ver}. Reload and try again."}
             if _version_tuple(dl_ver) <= _version_tuple(SCRIPT_VERSION):
                 return {"ok": False, "message": f"You already have V{SCRIPT_VERSION} (remote is V{dl_ver})."}
             try:
@@ -5550,8 +5571,8 @@ def token_utils_script():
         finally:
             runtime_state["update_inflight"] = False
 
-    async def _run_update_and_report(token):
-        result = await _apply_script_update()
+    async def _run_update_and_report(token, expected_version=""):
+        result = await _apply_script_update(expected_version)
         try:
             evaluate_js(
                 "(function(){if(typeof window.__ntuUpdateResult==='function')window.__ntuUpdateResult("
@@ -5568,7 +5589,9 @@ def token_utils_script():
         """Update card "Update Now" -> download + replace the script file."""
         # The click proves the card rendered: drop its inline fallback.
         token_utils_notice_rendered(token)
-        safe_create_task(_run_update_and_report(token))
+        # Expected version comes from the server-side notice entry, never from JS.
+        expected = notice_versions.get(str(token or ""), "")
+        safe_create_task(_run_update_and_report(token, expected))
 
     async def check_update():
         """Read SCRIPT_VERSION from the repo's main branch. Never runs remote code."""
@@ -5592,6 +5615,7 @@ def token_utils_script():
                                     "Update available",
                                     f"Installed: V{SCRIPT_VERSION}. Available: V{latest}. "
                                     "Use Update Now (or replace tokenutils.py), then reload the script in Nighty.",
+                                    expected_version=latest,
                                 )
                             return
         except (OSError, asyncio.TimeoutError, ValueError, aiohttp.ClientError):
@@ -5618,6 +5642,10 @@ def token_utils_script():
     add_token_button = manage_card.create_ui_element(UI.Button, label="Add Token", color="primary", variant="solid", full_width=True)
     add_multi_button = manage_card.create_ui_element(UI.Button, label="Add Multiple", color="default", variant="bordered", full_width=True)
     refresh_button = manage_card.create_ui_element(UI.Button, label="Refresh", color="default", variant="flat", full_width=True)
+    # V0.0.20: account metadata export (after Refresh, so ntuCardPager.natives
+    # hides them on page 2 with the other page-1 natives).
+    export_csv_button = manage_card.create_ui_element(UI.Button, label="Export CSV", color="default", variant="bordered", full_width=True)
+    export_json_button = manage_card.create_ui_element(UI.Button, label="Export JSON", color="default", variant="flat", full_width=True)
 
     add_token_button.onClick = open_token_input_modal
     add_multi_button.onClick = open_multi_modal
@@ -5660,6 +5688,81 @@ def token_utils_script():
             refresh_button.loading = False
 
     refresh_button.onClick = on_refresh
+
+    # ---------- account metadata export (V0.0.20) ----------
+    # Metadata only: the token value, session ids, device/launch ids and user
+    # ids are NEVER exported. Files land in scripts/json/ next to the tokens
+    # file / updater backups.
+    EXPORT_FIELDS = (
+        "username", "display_name", "platform", "tls_profile", "status",
+        "enabled", "valid", "created_at", "custom_status_text",
+    )
+
+    def _csv_safe(val):
+        # Ported verbatim from VC Manager 5.3 (formula-injection escaping).
+        s = str(val or "")
+        if s.startswith(("\t", "\r")) or s.lstrip().startswith(("=", "+", "-", "@")):
+            return "'" + s
+        return s
+
+    def _export_rows():
+        rows = []
+        for item in load_tokens().get("tokens", []):
+            if not isinstance(item, dict):
+                continue
+            status = str(item.get("status") or "online")
+            rows.append({
+                "username": str(item.get("username") or ""),
+                "display_name": str(item.get("display_name") or item.get("name") or ""),
+                "platform": normalize_platform(item.get("platform")),
+                "tls_profile": normalize_tls_profile(item.get("tls_profile")),
+                "status": status if status in STATUS_LABELS else "online",
+                "enabled": "yes" if item.get("enabled", True) else "no",
+                "valid": "yes" if item.get("valid", True) else "no",
+                "created_at": str(item.get("created_at") or ""),
+                "custom_status_text": str(item.get("custom_status_text") or ""),
+            })
+        return rows
+
+    def _write_export(fmt):
+        export_dir = TOKENS_PATH.parent
+        export_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        rows = _export_rows()
+        if fmt == "json":
+            out_path = export_dir / f"tokenutils_export_{ts}.json"
+            with open(out_path, "w", encoding="utf-8") as handle:
+                json.dump(rows, handle, indent=2, ensure_ascii=False)
+        else:
+            out_path = export_dir / f"tokenutils_export_{ts}.csv"
+            with open(out_path, "w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(list(EXPORT_FIELDS))
+                for row in rows:
+                    writer.writerow([_csv_safe(row[field]) for field in EXPORT_FIELDS])
+        return out_path, len(rows)
+
+    async def _on_export(fmt, button):
+        if button.loading:
+            return
+        button.loading = True
+        try:
+            out_path, count = await asyncio.to_thread(_write_export, fmt)
+            tab.toast("Export Saved", f"Saved {out_path.name} ({count} account(s)) in scripts/json/.", "SUCCESS")
+        except Exception as error:
+            print(f"{LOG_PREFIX} Export failed: {type(error).__name__}: {error}", type_="ERROR")
+            tab.toast("Export failed", "Could not write the export file. Check folder permissions.", "ERROR")
+        finally:
+            button.loading = False
+
+    def on_export_csv():
+        safe_create_task(_on_export("csv", export_csv_button))
+
+    def on_export_json():
+        safe_create_task(_on_export("json", export_json_button))
+
+    export_csv_button.onClick = on_export_csv
+    export_json_button.onClick = on_export_json
 
     # ---------- CARD 3: accounts table ----------
     accounts_card = new_card(gap=4)
