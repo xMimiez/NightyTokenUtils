@@ -1,5 +1,23 @@
-# Token Utils V0.0.16 -multi-account session/presence manager for Nighty
+# Token Utils V0.0.17 -multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
+
+# --- V0.0.17 ---
+# - Fix: healthy tokens marked invalid when connecting through a proxy.
+#   * Proxy connections never count identify-failure strikes or login
+#     timeouts: Discord silently dropping/closing a flagged datacenter IP says
+#     nothing about the token. Strikes only count on DIRECT connections.
+#   * The 2nd-strike REST re-check (GET /users/@me) always goes DIRECT, so a
+#     bad proxy can never frame a token as dead.
+#   * A non-auth server close / drop / login timeout before READY through a
+#     proxy marks that proxy invalid and rotates (auth-fatal 4004/4010-4014
+#     still mark the token invalid, proxy or not).
+# - Fix: tokens dying after a TLS profile change. The gateway session is now
+#   kept, so the new TLS connection RESUMEs (op 6) instead of re-IDENTIFYing.
+#   Platform changes still need a fresh IDENTIFY. Both now wait 4-7s between
+#   closing the old connection and opening the new one (anti-abuse spacing).
+# - "Set Status (all)" opens the full Set Status popup (emoji / custom emoji /
+#   text, Clear, Save) and applies it to every account. The "Status (all)"
+#   select applies online/idle/dnd to every account as soon as it changes.
 
 # --- V0.0.16 ---
 # - Dead tokens are now marked invalid deterministically instead of sitting on
@@ -228,7 +246,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.16"
+    SCRIPT_VERSION = "0.0.17"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -644,7 +662,7 @@ def token_utils_script():
         except Exception as error:
             return False, 0, str(error)
 
-    async def verify_token(token_value, platform="desktop", device_vendor_id=None, tls_profile="default", proxy_id=None):
+    async def verify_token(token_value, platform="desktop", device_vendor_id=None, tls_profile="default", proxy_id=None, direct=False):
         """Verify a token via REST GET /users/@me before saving or opening the
         gateway, exactly like VC Manager (verify_discord_token). Returns
         (ok, payload, error_message). Uses its own short-lived ClientSession with
@@ -686,6 +704,10 @@ def token_utils_script():
                     return False, None, f"Discord could not verify this account (HTTP {response.status})."
 
         try:
+            if direct:
+                # Never through a proxy (V0.0.17 dead-token re-check): a bad or
+                # flagged proxy must not be able to frame a token as dead.
+                return await attempt(None)
             return await run_with_proxy(proxy_id, attempt)
         except asyncio.TimeoutError:
             return False, None, "Discord did not answer the token check. Check your connection and try again."
@@ -2844,6 +2866,82 @@ def token_utils_script():
         def remove_js(self):
             return "element.style.opacity = '0';"
 
+    @cui_new(type="callable", name="SetAllStatusModal")
+    class SetAllStatusModal:
+        # Bulk twin of SetStatusModal (V0.0.17): same fields, no account_id.
+        # Prefill (base64 JSON) carries the shared current status, if any.
+        _init_params = ["self", "popup_id", "prefill"]
+
+        def __init__(self, popup_id=None, prefill=None):
+            self.html = """
+                <div style="position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;padding:14px;background:rgba(0,0,0,.72);backdrop-filter:blur(5px);">
+                    <div class="ntu-modal">
+                        <h3>Set Status (all)</h3>
+                        <div class="ntu-modal-note" style="margin:3px 0 4px;">Applies to every account.</div>
+                        <label class="ntu-modal-label">Emoji</label>
+                        <input data-ntu-emoji type="text" autocomplete="off" spellcheck="false" maxlength="64" placeholder="🎮" />
+                        <label class="ntu-modal-label">Custom Emoji (optional)</label>
+                        <input data-ntu-cemoji type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="200" placeholder="&lt;:blob:1234567890&gt; (optional, overrides emoji)" />
+                        <label class="ntu-modal-label">Status text</label>
+                        <input data-ntu-text type="text" autocomplete="off" maxlength="128" placeholder="Playing Nighty..." />
+                        <div class="ntu-modal-note" data-ntu-progress style="margin-top:6px;"></div>
+                        <div class="ntu-modal-err" data-ntu-err></div>
+                        <div class="ntu-modal-row">
+                            <button type="button" class="ntu-mbtn" data-ntu-close>Cancel</button>
+                            <button type="button" class="ntu-mbtn ntu-mbtn-danger" data-ntu-clear>Clear</button>
+                            <button type="button" class="ntu-mbtn ntu-mbtn-primary" data-ntu-add>Save</button>
+                        </div>
+                    </div>
+                </div>
+            """
+
+        def create_js(self):
+            return _POPUP_CB_JS + """
+                element.setAttribute('data-ntu-popup', '${data.popup_id}');
+                var emojiIn = element.querySelector('[data-ntu-emoji]');
+                var customIn = element.querySelector('[data-ntu-cemoji]');
+                var textIn = element.querySelector('[data-ntu-text]');
+                var saveBtn = element.querySelector('[data-ntu-add]');
+                var clearBtn = element.querySelector('[data-ntu-clear]');
+                var errEl = element.querySelector('[data-ntu-err]');
+                try {
+                    var bin = atob('${data.prefill}');
+                    var bytes = new Uint8Array(bin.length);
+                    for(var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                    var pre = JSON.parse(new TextDecoder().decode(bytes)) || {};
+                    emojiIn.value = pre.emoji || '';
+                    customIn.value = pre.custom_emoji || '';
+                    textIn.value = pre.text || '';
+                } catch(e){}
+                var closed = false;
+                var onKey = function(e){ if(e.key === 'Escape') doClose(); };
+                function doClose(){ if(closed) return; closed = true; document.removeEventListener('keydown', onKey); if(element.remove) element.remove(); }
+                element.querySelectorAll('[data-ntu-close]').forEach(function(b){ b.addEventListener('click', doClose); });
+                document.addEventListener('keydown', onKey);
+                function submit(){
+                    var emoji = (emojiIn.value || '').trim();
+                    var custom = (customIn.value || '').trim();
+                    var text = (textIn.value || '').trim();
+                    if(!emoji && !custom && !text){ errEl.textContent = 'Add an emoji or some text.'; errEl.style.display = 'block'; return; }
+                    errEl.style.display = 'none';
+                    saveBtn.disabled = true; clearBtn.disabled = true; saveBtn.textContent = 'Saving...';
+                    cb('token_utils_set_status_all', '${data.popup_id}', emoji, custom, text);
+                }
+                saveBtn.addEventListener('click', submit);
+                clearBtn.addEventListener('click', function(){
+                    errEl.style.display = 'none';
+                    saveBtn.disabled = true; clearBtn.disabled = true; clearBtn.textContent = 'Clearing...';
+                    cb('token_utils_set_status_all', '${data.popup_id}', '', '', '');
+                });
+                [emojiIn, customIn, textIn].forEach(function(inp){
+                    inp.addEventListener('keydown', function(e){ if(e.key === 'Enter'){ e.preventDefault(); submit(); } });
+                });
+                setTimeout(function(){ try { textIn.focus(); } catch(e){} }, 60);
+            """
+
+        def remove_js(self):
+            return "element.style.opacity = '0';"
+
     # ==================== ACCOUNT GATEWAY SESSION ====================
     def _ui_refresh():
         """Repaint the hero/section counters and the accounts table."""
@@ -3041,11 +3139,13 @@ def token_utils_script():
             return False
 
         # ---- platform / TLS fingerprint ----
-        async def force_reconnect(self):
+        async def force_reconnect(self, delay=0):
             """Drop the current gateway connection and open a fresh one. Ported
             from VC Manager: cancel the reconnect loop, close the socket (4000),
             null the ws, then start the gateway again. Used when the platform or
-            TLS fingerprint changes and the live connection must be rebuilt."""
+            TLS fingerprint changes and the live connection must be rebuilt.
+            delay (V0.0.17): seconds to wait between the close and the new
+            connection; the row shows "Reconnecting" meanwhile."""
             self._terminal_failure = False
             self._reconnect_attempts = 0
             self._retry_delay = None
@@ -3062,6 +3162,15 @@ def token_utils_script():
                     pass
             if self.ws is old_ws:
                 self.ws = None
+            if delay and delay > 0:
+                # _closing holds off the loop's own reconnect and the watchdog
+                # while we wait, so nothing reconnects early.
+                self._closing = True
+                self._set_conn("Reconnecting")
+                await asyncio.sleep(delay)
+                if self.conn_status in ("Closed", "Disabled") or self._terminal_failure:
+                    # Deleted/disabled (or marked dead) during the wait.
+                    return False
             self._closing = False
             self._starting = False
             return await self.start_gateway()
@@ -3077,20 +3186,26 @@ def token_utils_script():
             update_saved_token(self.record_id, platform=plat)
             # Resume across a different platform is invalid - force a new IDENTIFY.
             self._clear_gateway_session()
-            return await self.force_reconnect()
+            # Spacing the re-identify away from the close so Discord's
+            # anti-abuse doesn't flag the rapid reconnect.
+            return await self.force_reconnect(delay=random.uniform(4, 7))
 
         async def set_tls_profile(self, tls_value):
             """Switch the account's TLS fingerprint profile and reconnect so the
-            new ClientSession/ws_connect uses the new SSLContext. The stored
-            gateway session is cleared so a fresh connection (new TLS handshake)
-            is made rather than a RESUME on the old transport."""
+            new ClientSession/ws_connect uses the new SSLContext. V0.0.17: the
+            stored gateway session is KEPT - session_id/sequence are valid
+            across transports, so the new TLS connection RESUMEs (op 6) instead
+            of sending a fresh IDENTIFY right after the close (the rapid
+            re-identify pattern Discord's anti-abuse punishes). Only a platform
+            change needs a new session."""
             key = normalize_tls_profile(tls_value)
             if key == self.tls_profile:
                 return True
             self.tls_profile = key
             update_saved_token(self.record_id, tls_profile=key)
-            self._clear_gateway_session()
-            return await self.force_reconnect()
+            # Spacing the re-identify away from the close so Discord's
+            # anti-abuse doesn't flag the rapid reconnect.
+            return await self.force_reconnect(delay=random.uniform(4, 7))
 
         def _mark_invalid(self):
             update_saved_token(self.record_id, valid=False)
@@ -3119,14 +3234,17 @@ def token_utils_script():
 
         async def _rest_recheck_token(self):
             """One-shot GET /users/@me with the account's platform/TLS. A 401
-            kills the session at once instead of waiting for a 3rd gateway try."""
+            kills the session at once instead of waiting for a 3rd gateway try.
+            V0.0.17: always DIRECT (never through a proxy), so a bad or flagged
+            proxy can never frame a healthy token as dead."""
             try:
                 ok, _payload, error_message = await verify_token(
                     self.token,
                     platform=self.platform,
                     device_vendor_id=self.device_vendor_id or None,
                     tls_profile=self.tls_profile,
-                    proxy_id=self.proxy_id or None,
+                    proxy_id=None,
+                    direct=True,
                 )
             except Exception as error:
                 print(f"{LOG_PREFIX} {self.name}: token re-check failed: {error}", type_="ERROR")
@@ -3219,9 +3337,16 @@ def token_utils_script():
                 if self.ws is gateway_ws and not gateway_ws.closed and not self._closing:
                     if not self.online:
                         # READY/RESUMED reset this. A dead token that never
-                        # gets a 4004 still stops after three tries.
-                        self._login_timeouts += 1
-                        if self._login_timeouts >= 3:
+                        # gets a 4004 still stops after three tries. V0.0.17:
+                        # only DIRECT connections count - a proxy IP Discord
+                        # ignores is the proxy's fault, not the token's.
+                        via_proxy = self.proxy_in_use
+                        if via_proxy is not None:
+                            # Likely a flagged proxy IP: rotate off it.
+                            set_proxy_result(via_proxy, False)
+                        else:
+                            self._login_timeouts += 1
+                        if via_proxy is None and self._login_timeouts >= 3:
                             self._terminal_failure = True
                             self._mark_invalid()
                             self._set_conn(
@@ -3341,6 +3466,8 @@ def token_utils_script():
 
             self._starting = True
             try:
+                # Per connection: set again right after ws_connect (None = direct).
+                self.proxy_in_use = None
                 self._closing = False
                 self._set_conn("Connecting")
                 if self.http_session is None or self.http_session.closed:
@@ -3476,8 +3603,9 @@ def token_utils_script():
                 if not self._closing:
                     print(f"{LOG_PREFIX} Heartbeat stopped for {self.name}: {error}", type_="ERROR")
 
-        def _handle_server_close(self, gateway_ws, transport_error=False):
+        def _handle_server_close(self, gateway_ws, transport_error=False, proxy_id=None, ready_seen=False):
             """Apply the socket's close code (4004 etc.) and set the row status.
+            proxy_id: the proxy this connection went through (None = direct).
             Returns should_reconnect."""
             if self._terminal_failure:
                 # Already marked dead (e.g. login-timeout limit): keep the
@@ -3487,10 +3615,29 @@ def token_utils_script():
             parking = self._parking
             status, message, should_reconnect, retry_delay = self._close_info(close_code)
             code_value = self._normalise_close_code(close_code)
+            auth_fatal = code_value in (4004, 4010, 4011, 4012, 4013, 4014)
             if not parking and code_value in (4007, 4009, 4000):
                 self._clear_gateway_session()
-            if not parking and code_value in (4004, 4010, 4011, 4012, 4013, 4014):
+            if not parking and auth_fatal:
+                # Dead token even through a proxy: Discord read the token.
                 self._mark_invalid()
+            if (
+                proxy_id
+                and not auth_fatal
+                and not ready_seen
+                and not parking
+                and not self._closing
+            ):
+                # V0.0.17: Discord closed/dropped a proxied connection before
+                # READY - the proxy IP is likely flagged. Mark the proxy
+                # invalid so the reconnect picks another (or goes direct).
+                # Closes after READY (routine reconnects) leave it alone.
+                print(
+                    f"{LOG_PREFIX} {self.name}: Discord dropped the connection through a proxy "
+                    f"(close {code_value}); proxy marked invalid, rotating.",
+                    type_="ERROR",
+                )
+                set_proxy_result(proxy_id, False)
             if not should_reconnect:
                 self._terminal_failure = True
             self._retry_delay = retry_delay
@@ -3506,6 +3653,10 @@ def token_utils_script():
             should_reconnect = True
             gateway_heartbeat_task = None
             ready_seen = False
+            # The proxy THIS connection went through (None = direct). Captured
+            # now: start_gateway sets proxy_in_use right before creating this
+            # task, and a later connection may overwrite the attribute.
+            conn_proxy = self.proxy_in_use
             try:
                 async for msg in gateway_ws:
                     if msg.type == aiohttp.WSMsgType.TEXT:
@@ -3578,7 +3729,7 @@ def token_utils_script():
                     elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSE):
                         # aiohttp normally ends `async for` on these (see the
                         # else clause below); kept for safety.
-                        should_reconnect = self._handle_server_close(gateway_ws)
+                        should_reconnect = self._handle_server_close(gateway_ws, proxy_id=conn_proxy, ready_seen=ready_seen)
                         break
                     elif msg.type == aiohttp.WSMsgType.ERROR:
                         if self._terminal_failure:
@@ -3591,8 +3742,11 @@ def token_utils_script():
                         # with close_code None. If this connection sent its
                         # login and never became ready, count it as a failed
                         # sign-in, same 3-strike limit as the login timeout.
+                        # V0.0.17: DIRECT connections only - through a proxy
+                        # this is the proxy IP being dropped, not the token.
                         if (
-                            not self._parking
+                            conn_proxy is None
+                            and not self._parking
                             and not self._closing
                             and not ready_seen
                             and not self.online
@@ -3603,7 +3757,7 @@ def token_utils_script():
                                 self._fail_dead_token("Discord never finished signing in - token marked invalid.")
                                 should_reconnect = False
                                 break
-                        should_reconnect = self._handle_server_close(gateway_ws, transport_error=True)
+                        should_reconnect = self._handle_server_close(gateway_ws, transport_error=True, proxy_id=conn_proxy, ready_seen=ready_seen)
                         break
                 else:
                     # aiohttp's `async for` stops on CLOSE/CLOSED without
@@ -3618,7 +3772,7 @@ def token_utils_script():
                         # and retry delay already.
                         pass
                     else:
-                        should_reconnect = self._handle_server_close(gateway_ws)
+                        should_reconnect = self._handle_server_close(gateway_ws, proxy_id=conn_proxy, ready_seen=ready_seen)
             except asyncio.CancelledError:
                 should_reconnect = False
                 raise
@@ -3651,8 +3805,12 @@ def token_utils_script():
                     and not self._closing
                     and not self._parking
                     and not self._terminal_failure
+                    and conn_proxy is None
                 ):
                     # A fresh IDENTIFY ended without READY: one strike.
+                    # V0.0.17: only on DIRECT connections. Through a proxy,
+                    # Discord silently dropping/closing a flagged datacenter
+                    # IP is normal and says nothing about the token.
                     self._note_identify_failure()
                 _ui_refresh()
                 if is_current_generation and not self._closing and not self._parking and should_reconnect and not self._terminal_failure:
@@ -4043,6 +4201,79 @@ def token_utils_script():
     def token_utils_set_status(popup_id, account_id, emoji, custom_emoji, text):
         safe_create_task(_do_set_custom_status(popup_id, account_id, emoji, custom_emoji, text))
 
+    async def _do_set_custom_status_all(popup_id, emoji, custom_emoji, text):
+        """Bulk SetStatusModal (V0.0.17): save + apply one custom status (or
+        clear it) on every valid account via apply_custom_status_rest."""
+        text = str(text or "").strip()
+        if len(text) > CUSTOM_STATUS_MAX:
+            _popup_error(popup_id, f"Status text is limited to {CUSTOM_STATUS_MAX} characters.", add_label="Save")
+            return
+        emoji_payload = parse_status_emoji(custom_emoji) or parse_status_emoji(emoji)
+        clearing = not text and emoji_payload is None
+        records = [
+            item for item in load_tokens().get("tokens", [])
+            if item.get("valid", True) and str(item.get("id") or "") and item.get("token")
+        ]
+        if not records:
+            _close_popup(popup_id)
+            tab.toast("No accounts", "There are no valid accounts to update.", "ERROR")
+            return
+        succeeded = 0
+        failures = []
+        total = len(records)
+        for index, record in enumerate(records, start=1):
+            tid = str(record.get("id") or "")
+            _popup_progress(popup_id, f"Applying {index}/{total}...")
+            update_saved_token(tid, custom_status_text=text, custom_status_emoji=emoji_payload or "")
+            try:
+                ok, status_code, err = await apply_custom_status_rest(
+                    record.get("token"),
+                    text,
+                    emoji_payload,
+                    platform=normalize_platform(record.get("platform")),
+                    device_vendor_id=str(record.get("device_vendor_id") or "") or None,
+                    tls_profile=normalize_tls_profile(record.get("tls_profile")),
+                    proxy_id=str(record.get("proxy_id") or ""),
+                )
+            except Exception as error:
+                ok, status_code, err = False, 0, str(error)
+            session = sessions.get(tid)
+            if session is not None:
+                session.custom_status_text = text[:CUSTOM_STATUS_MAX]
+                session.custom_status_emoji = clean_status_emoji(emoji_payload)
+            name = str(record.get("display_name") or record.get("name") or "Account")
+            if ok:
+                succeeded += 1
+            else:
+                where = f" (HTTP {status_code})" if status_code else ""
+                failures.append(name)
+                print(f"{LOG_PREFIX} Custom status not applied for {name}{where}: {err}", type_="ERROR")
+            if index < total:
+                # Gentle spacing between accounts' settings PATCHes.
+                await asyncio.sleep(random.uniform(0.4, 0.9))
+        _close_popup(popup_id)
+        _ui_refresh()
+        if failures and not succeeded:
+            tab.toast("Not applied", f"Discord did not apply the status on any of {total} accounts.", "ERROR")
+        elif failures:
+            verb = "cleared" if clearing else "set"
+            tab.toast(
+                f"Custom status {verb} for {succeeded} accounts",
+                f"{len(failures)} failed: {', '.join(failures[:3])}{'...' if len(failures) > 3 else ''}",
+                "ERROR",
+            )
+        elif clearing:
+            tab.toast("Custom status cleared", f"Removed from {succeeded} accounts.", "SUCCESS")
+        else:
+            tab.toast(
+                f"Custom status set for {succeeded} accounts",
+                f"{custom_status_label(text, emoji_payload)} is now live.",
+                "SUCCESS",
+            )
+
+    def token_utils_set_status_all(popup_id, emoji, custom_emoji, text):
+        safe_create_task(_do_set_custom_status_all(popup_id, emoji, custom_emoji, text))
+
     # ==================== MODAL OPENERS ====================
     def _format_created(iso_value):
         try:
@@ -4098,6 +4329,31 @@ def token_utils_script():
         tab.setstatusmodal(
             popup_id="ntu-pop-" + uuid.uuid4().hex,
             account_id=str(record.get("id") or ""),
+            prefill=base64.b64encode(json.dumps(prefill, ensure_ascii=False).encode("utf-8")).decode("ascii"),
+        )
+
+    def _status_prefill_fields(record):
+        """(plain_emoji, custom_emoji, text) of a record's saved custom status."""
+        emoji = clean_status_emoji(record.get("custom_status_emoji"))
+        plain_emoji = ""
+        custom_emoji = ""
+        if emoji is not None:
+            if emoji.get("id"):
+                prefix = "a" if emoji.get("animated") else ""
+                custom_emoji = f"<{prefix}:{emoji['name']}:{emoji['id']}>"
+            else:
+                plain_emoji = emoji["name"]
+        return plain_emoji, custom_emoji, str(record.get("custom_status_text") or "")
+
+    def open_set_all_status_modal():
+        """Bulk popup. Prefills the current status only when every valid
+        account shares the same one; otherwise starts blank."""
+        records = [item for item in load_tokens().get("tokens", []) if item.get("valid", True)]
+        shared = {_status_prefill_fields(item) for item in records}
+        plain_emoji, custom_emoji, text = shared.pop() if len(shared) == 1 else ("", "", "")
+        prefill = {"emoji": plain_emoji, "custom_emoji": custom_emoji, "text": text}
+        tab.setallstatusmodal(
+            popup_id="ntu-pop-" + uuid.uuid4().hex,
             prefill=base64.b64encode(json.dumps(prefill, ensure_ascii=False).encode("utf-8")).decode("ascii"),
         )
 
@@ -4333,8 +4589,8 @@ def token_utils_script():
                 and session.ws is not None and not session.ws.closed
             )
             if live:
-                await session.set_platform(new_plat)
                 tab.toast("Platform changed", f"{PLATFORM_LABELS[new_plat]} - reconnecting this account.", "SUCCESS")
+                await session.set_platform(new_plat)
             else:
                 if session is not None:
                     session.platform = new_plat
@@ -4354,12 +4610,13 @@ def token_utils_script():
                 and session.ws is not None and not session.ws.closed
             )
             if live:
-                await session.set_tls_profile(new_tls)
                 tab.toast("TLS profile changed", f"{tls_profile_label(new_tls)} - reconnecting this account.", "SUCCESS")
+                await session.set_tls_profile(new_tls)
             else:
                 if session is not None:
                     session.tls_profile = new_tls
-                    session._clear_gateway_session()
+                    # V0.0.17: keep the session - a TLS change RESUMEs (op 6);
+                    # only a platform change needs a fresh IDENTIFY.
                 tab.toast("TLS profile saved", f"{tls_profile_label(new_tls)} saved. It applies when the account connects.", "INFO")
             _ui_refresh()
         elif action == "info":
@@ -4739,42 +4996,41 @@ def token_utils_script():
     accounts_card = new_card(gap=4)
     accounts_card.create_ui_element(UI.Section, title="Accounts", subtitle="Set a status per account, or apply to all.", subkey="")
 
-    apply_pending = {"status": "online"}
     status_all = accounts_card.create_ui_element(
         UI.Select, label="Status (all)", items=status_items(),
         selected_items=["online"], mode="single", full_width=True,
     )
     set_status_all_button = accounts_card.create_ui_element(UI.Button, label="Set Status (all)", color="primary", variant="bordered", full_width=True)
 
+    async def _apply_presence_all(new_status):
+        """Push online/idle/dnd to every account now (presence op 3)."""
+        data = load_tokens()
+        for item in data.get("tokens", []):
+            tid = str(item.get("id") or "")
+            update_saved_token(tid, status=new_status)
+            session = sessions.get(tid)
+            if session is not None:
+                session.status = new_status
+                await session.send_presence()
+        _ui_refresh()
+        tab.toast(
+            "Status applied",
+            f"All accounts set to {STATUS_LABELS[new_status]}.",
+            "SUCCESS",
+        )
+
     def on_status_all(selected):
+        # V0.0.17: the select applies online/idle/dnd to all directly (the
+        # button now opens the bulk custom-status popup).
         choice = (selected or ["online"])[0]
-        apply_pending["status"] = choice if choice in STATUS_LABELS else "online"
+        new_status = choice if choice in STATUS_LABELS else "online"
+        safe_create_task(_apply_presence_all(new_status))
 
     status_all.onChange = on_status_all
 
-    async def on_set_status_all():
-        """Push the chosen status to every account now (presence op 3)."""
-        if set_status_all_button.loading:
-            return
-        set_status_all_button.loading = True
-        try:
-            new_status = apply_pending["status"]
-            data = load_tokens()
-            for item in data.get("tokens", []):
-                tid = str(item.get("id") or "")
-                update_saved_token(tid, status=new_status)
-                session = sessions.get(tid)
-                if session is not None:
-                    session.status = new_status
-                    await session.send_presence()
-            _ui_refresh()
-            tab.toast(
-                "Status applied",
-                f"All accounts set to {STATUS_LABELS[new_status]}.",
-                "SUCCESS",
-            )
-        finally:
-            set_status_all_button.loading = False
+    def on_set_status_all():
+        """Open the bulk custom-status popup (emoji / custom emoji / text)."""
+        open_set_all_status_modal()
 
     set_status_all_button.onClick = on_set_status_all
 
@@ -4787,6 +5043,7 @@ def token_utils_script():
             token_utils_add_multi,
             token_utils_delete_account,
             token_utils_set_status,
+            token_utils_set_status_all,
             token_utils_notice_rendered,
             token_utils_add_proxies,
         ):
