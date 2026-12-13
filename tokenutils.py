@@ -1,5 +1,15 @@
-# Token Utils V0.0.13 -multi-account session/presence manager for Nighty
+# Token Utils V0.0.14 -multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
+
+# --- V0.0.14 ---
+# - Fix: paging the Token Management card to page 2 showed "ERROR: The object
+#   can not be found here." and no page-2 controls. The page switch toggled
+#   Nighty's native `visible` flag at runtime, which made Nighty re-render the
+#   card and trip over the CUI placeholders. Page-2 controls (Rotation select,
+#   "Route accounts through proxies" switch, Add Proxy, Test All) are now HTML
+#   inside the CUI proxy pager; the page switch is JS-only and never touches a
+#   native element. The page-1 buttons stay visible (below the proxy manager
+#   on page 2).
 
 # --- V0.0.13 ---
 # - Rotating proxy manager. The Token Management card is now paged (same
@@ -193,7 +203,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.13"
+    SCRIPT_VERSION = "0.0.14"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -785,7 +795,7 @@ def token_utils_script():
     PROXY_ROTATION_LABELS = {"off": "Off", "round": "Round-robin", "random": "Random"}
     PROXY_TEST_URL = "https://discord.com/api/v10/gateway"
     # Round-robin counter (one per script load) + rows currently being tested.
-    proxy_runtime = {"rr": 0, "testing": set()}
+    proxy_runtime = {"rr": 0, "testing": set(), "test_all": False}
 
     def _default_proxy_settings():
         return {"proxies": [], "rotation": "off", "enabled": False}
@@ -1565,6 +1575,16 @@ def token_utils_script():
     .ntu-cp:not([data-page="1"]) .ntu-cp-p1{display:none}
     .ntu-acc-head.ntu-px-grid,.ntu-acc-row.ntu-px-row{grid-template-columns:minmax(180px,2.2fr) 110px minmax(150px,1fr)}
     .ntu-px-str{font-family:ui-monospace,Consolas,monospace;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+    .ntu-px-ctl{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:6px 0 10px}
+    .ntu-px-lbl{font-size:11px;font-weight:700;color:#94a3b8;text-transform:uppercase;letter-spacing:.04em}
+    .ntu-px-sw{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 11px;border:1px solid rgba(255,255,255,.14);
+      border-radius:8px;background:rgba(255,255,255,.06);font-size:12px;font-weight:700;cursor:pointer;user-select:none;white-space:nowrap}
+    .ntu-px-sw input{margin:0;width:15px;height:15px;accent-color:#5865f2;cursor:pointer}
+    .ntu-px-sw[data-on="1"]{background:rgba(35,165,90,.22);border-color:rgba(35,165,90,.45)}
+    .ntu-px-ctl .ntu-px-sp{flex:1 1 auto}
+    .ntu-btn.ntu-btn-primary,.ntu-btn.ntu-btn-primary:hover{background:linear-gradient(135deg,#5865f2,#4752c4);border-color:transparent;color:#fff}
+    .ntu-btn.ntu-btn-primary:hover{filter:brightness(1.1)}
+    .ntu-px-ctl .ntu-btn:disabled{opacity:.6;cursor:wait}
     .ntu-acc-empty{padding:26px;text-align:center;font-size:13px;color:#94a3b8;border:1px dashed rgba(255,255,255,.12);border-radius:10px;margin-top:4px}
     .ntu-ov{position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;padding:14px;
       background:rgba(0,0,0,.72);backdrop-filter:blur(5px)}
@@ -1799,9 +1819,10 @@ def token_utils_script():
       };
 
       // ---------- card pager (Token Management: page 1 tokens / page 2 proxies) ----------
-      // Native Nighty controls are shown/hidden server-side (their visible
-      // property) via the 'card-page' action; CUI parts tagged
-      // data-ntu-cardpage-of / data-ntu-cardpage are toggled here in JS only.
+      // Only CUI parts tagged data-ntu-cardpage-of / data-ntu-cardpage are
+      // toggled, here in JS. No native element is ever shown/hidden on a page
+      // switch (a runtime visible toggle crashed Nighty's card re-render);
+      // 'card-page' just tells Python which page is current.
       var C = window.ntuCardPager = window.ntuCardPager || { states:{} };
       C.states = C.states || {};
       C.get = function(id){
@@ -1849,14 +1870,77 @@ def token_utils_script():
       P.states = P.states || {};
       P.pageSize = 8;
       P.COLORS = { valid:'#23a55a', invalid:'#f23f43', unchecked:'#8a8f98', testing:'#f0b232' };
-      P.update = function(pagerId, rows){
+      P.ROTATION = [['off','Off'],['round','Round-robin'],['random','Random']];
+      P.update = function(pagerId, rows, ctl){
         var prev = P.states[pagerId] || { page:0 };
         prev.rows = Array.isArray(rows) ? rows : [];
+        if(ctl && typeof ctl === 'object') prev.ctl = ctl;
         var totalPages = Math.max(1, Math.ceil(prev.rows.length / P.pageSize));
         prev.page = Math.min(Math.max(0, prev.page||0), totalPages-1);
         prev.sig = JSON.stringify(prev.rows) + '|' + prev.page;
+        prev.ctlSig = JSON.stringify(prev.ctl || {});
         P.states[pagerId] = prev;
+        P.renderCtl(pagerId, true);
         P.render(pagerId);
+      };
+      // Page-2 card controls. Rebuilt only when their state changes so an
+      // open <select> is not closed by unrelated refreshes. A local click
+      // marks the box dirty: the timer leaves it alone and the next server
+      // push rebuilds it from the saved settings (reverts a failed save).
+      P.renderCtl = function(pagerId, fromServer){
+        var root = document.getElementById(pagerId); if(!root) return;
+        var box = root.querySelector('[data-ntu-px-ctl]'); if(!box) return;
+        var state = P.states[pagerId] || {};
+        var ctl = state.ctl || { rotation:'off', enabled:false, test_all:false };
+        var sig = state.ctlSig || JSON.stringify(ctl);
+        var dirty = box.dataset.ntuDirty === '1';
+        if(box.firstChild){
+          if(dirty && !fromServer) return;
+          if(!dirty && box.dataset.ntuSig === sig) return;
+        }
+        box.dataset.ntuSig = sig;
+        box.dataset.ntuDirty = '0';
+        clearEl(box);
+        function act(action, value){ box.dataset.ntuDirty = '1'; A.rowAction(pagerId, pagerId, action, value); }
+
+        var lbl = document.createElement('span');
+        lbl.className = 'ntu-px-lbl'; lbl.textContent = 'Rotation';
+        var rot = A.mkSelect(P.ROTATION, ctl.rotation || 'off', function(){
+          act('rotation', this.value);
+        });
+        rot.title = 'Proxy rotation';
+
+        var sw = document.createElement('label');
+        sw.className = 'ntu-px-sw';
+        sw.setAttribute('data-on', ctl.enabled ? '1' : '0');
+        var cb = document.createElement('input');
+        cb.type = 'checkbox'; cb.checked = !!ctl.enabled;
+        cb.addEventListener('click', function(e){ e.stopPropagation(); });
+        cb.addEventListener('change', function(){
+          sw.setAttribute('data-on', cb.checked ? '1' : '0');
+          act('route-toggle', cb.checked ? 'on' : 'off');
+        });
+        var swt = document.createElement('span');
+        swt.textContent = 'Route accounts through proxies';
+        sw.appendChild(cb); sw.appendChild(swt);
+
+        var sp = document.createElement('span'); sp.className = 'ntu-px-sp';
+
+        var addBtn = document.createElement('button');
+        addBtn.type = 'button'; addBtn.className = 'ntu-btn ntu-btn-primary'; addBtn.textContent = 'Add Proxy';
+        addBtn.addEventListener('click', function(e){ e.stopPropagation(); A.rowAction(pagerId, pagerId, 'add-proxy', ''); });
+        var testBtn = document.createElement('button');
+        testBtn.type = 'button'; testBtn.className = 'ntu-btn';
+        testBtn.textContent = ctl.test_all ? 'Testing...' : 'Test All';
+        testBtn.disabled = !!ctl.test_all;
+        testBtn.addEventListener('click', function(e){
+          e.stopPropagation();
+          testBtn.disabled = true; testBtn.textContent = 'Testing...';
+          act('test-all', '');
+        });
+
+        box.appendChild(lbl); box.appendChild(rot); box.appendChild(sw);
+        box.appendChild(sp); box.appendChild(addBtn); box.appendChild(testBtn);
       };
       P.move = function(pagerId, dir){
         var s = P.states[pagerId]; if(!s) return;
@@ -1867,6 +1951,7 @@ def token_utils_script():
       };
       P.render = function(pagerId){
         var root = document.getElementById(pagerId); if(!root) return;
+        P.renderCtl(pagerId, false);
         var state = P.states[pagerId] || { rows:[], page:0 };
         var rows = Array.isArray(state.rows) ? state.rows : [];
         var totalPages = Math.max(1, Math.ceil(rows.length / P.pageSize));
@@ -1944,6 +2029,7 @@ def token_utils_script():
       P.ensure = function(){
         Object.keys(P.states).forEach(function(pid){
           var r = document.getElementById(pid);
+          if(r) P.renderCtl(pid, false);
           if(r && r.dataset.ntuSig !== (P.states[pid].sig || '')) P.render(pid);
         });
       };
@@ -2389,7 +2475,10 @@ def token_utils_script():
     class ProxyPager:
         """Proxy list for page 2 of the Token Management card. Same pager chrome
         and CSS as AccountsPager; rows rendered by window.ntuProxies. Hidden in
-        JS (never via Nighty's visible flag) unless the card is on page 2."""
+        JS (never via Nighty's visible flag) unless the card is on page 2.
+        The page-2 controls (Rotation select, Route switch, Add Proxy, Test
+        All) are HTML in [data-ntu-px-ctl], wired through the hidden action
+        button like the row Test / Remove buttons."""
         _init_params = ["self", "pager_id", "card_id", "on_action"]
 
         def __init__(self, pager_id=None, card_id=None, on_action=None):
@@ -2402,6 +2491,7 @@ def token_utils_script():
                         <button type="button" class="ntu-acc-nav" data-ntu-next onclick="window.ntuProxies.move('${data.pager_id}', 1)">&rsaquo;</button>
                     </div>
                     <button type="button" data-ntu-action-proxy onclick="${on_action}" style="display:none;"></button>
+                    <div class="ntu-px-ctl" data-ntu-px-ctl></div>
                     <div class="ntu-acc-head ntu-px-grid">
                         <span>Proxy</span><span>Status</span><span>Controls</span>
                     </div>
@@ -3887,6 +3977,66 @@ def token_utils_script():
     def token_utils_add_proxies(popup_id, text):
         safe_create_task(_do_add_proxies(popup_id, text))
 
+    def set_manage_page(value):
+        """Token Management card page (0 = tokens, 1 = proxies). State + JS
+        only: no native element is shown/hidden here (see CARD 2)."""
+        try:
+            page = 1 if int(str(value or "0").strip()) == 1 else 0
+        except ValueError:
+            page = 0
+        manage_page["page"] = page
+        _ui_refresh()
+
+    def set_proxy_rotation(value):
+        choice = value if value in PROXY_ROTATION_LABELS else "off"
+        if update_proxy_settings(rotation=choice):
+            tab.toast("Rotation saved", f"{PROXY_ROTATION_LABELS[choice]}. Applies on each account's next connect.", "SUCCESS")
+        else:
+            tab.toast("Not saved", "Could not save the proxy file. Try again.", "ERROR")
+        _ui_refresh()
+
+    def set_proxy_routing(value):
+        enabled = str(value or "").strip().lower() in ("on", "1", "true")
+        if update_proxy_settings(enabled=enabled):
+            tab.toast(
+                "Proxies on" if enabled else "Proxies off",
+                "Applies on each account's next connect." if enabled else "New connections go direct.",
+                "SUCCESS",
+            )
+        else:
+            tab.toast("Not saved", "Could not save the proxy file. Try again.", "ERROR")
+        _ui_refresh()
+
+    async def test_all_proxies():
+        if proxy_runtime["test_all"]:
+            _ui_refresh()  # clears the JS controls' optimistic state
+            return
+        proxy_runtime["test_all"] = True
+        _ui_refresh()
+        try:
+            items = list(load_proxies()["proxies"])
+            if not items:
+                tab.toast("No proxies", "Add a proxy first.", "INFO")
+                return
+            good = 0
+            tested = 0
+            for index, item in enumerate(items):
+                if index:
+                    await asyncio.sleep(0.3)
+                if find_proxy(load_proxies(), item["id"]) is None:
+                    continue  # removed while the run was going
+                ok, _ = await _run_proxy_test(item)
+                tested += 1
+                good += 1 if ok else 0
+            tab.toast(
+                "Proxy test finished",
+                f"{good} valid, {tested - good} invalid of {tested}.",
+                "SUCCESS" if good else "ERROR",
+            )
+        finally:
+            proxy_runtime["test_all"] = False
+            _ui_refresh()
+
     async def _run_proxy_test(item):
         """Test one proxy record, store the result, keep the row's Testing tag."""
         pid = item["id"]
@@ -3933,6 +4083,19 @@ def token_utils_script():
         tid = str(tid or "")
         if action == "card-page":
             set_manage_page(value)
+            return
+        # Page-2 card controls (HTML inside the ProxyPager).
+        if action == "rotation":
+            set_proxy_rotation(value)
+            return
+        if action == "route-toggle":
+            set_proxy_routing(value)
+            return
+        if action == "add-proxy":
+            open_add_proxy_modal()
+            return
+        if action == "test-all":
+            await test_all_proxies()
             return
         if action.startswith("proxy-"):
             await _do_proxy_action(action, tid, value)
@@ -4153,12 +4316,21 @@ def token_utils_script():
             })
         return rows
 
+    def proxy_controls_payload():
+        data = load_proxies()
+        return {
+            "rotation": data["rotation"],
+            "enabled": bool(data["enabled"]),
+            "test_all": bool(proxy_runtime["test_all"]),
+        }
+
     def update_proxy_rows():
         rows = proxy_rows_payload()
         try:
             evaluate_js(
                 "window.ntuProxies && window.ntuProxies.update("
-                + json.dumps(PROXY_PAGER_ID) + ", " + json.dumps(rows) + ")"
+                + json.dumps(PROXY_PAGER_ID) + ", " + json.dumps(rows)
+                + ", " + json.dumps(proxy_controls_payload()) + ")"
             )
         except Exception as error:
             print(f"{LOG_PREFIX} Could not push proxy rows: {error}", type_="ERROR")
@@ -4324,101 +4496,24 @@ def token_utils_script():
 
     # ---------- CARD 2: token management ----------
     # Two pages behind the CardPager header's < > (same chrome as the accounts
-    # table). Native controls switch with Nighty's own `visible` flag (they stay
-    # bound and keep working); the CUI ProxyPager is toggled in JS only.
+    # table). The page switch NEVER touches a native element's `visible` flag:
+    # a runtime visible toggle makes Nighty re-diff the card, which trips over
+    # the NTU:: placeholders our CUI layer replaced ("The object can not be
+    # found here."). Page 2 is entirely the CUI ProxyPager (its Rotation /
+    # Route / Add Proxy / Test All controls are HTML inside it) and is shown /
+    # hidden in JS only. The ProxyPager sits above the page-1 native buttons,
+    # which stay always visible (below the proxy manager on page 2).
     manage_card = new_card(gap=4)
     manage_card.create_ui_element(UI.CardPager, pager_id=MANAGE_PAGER_ID, on_action=handle_row_action)
-    # Page 1: tokens
+    # Page 2: rotating proxies (CUI only, display toggled in JS)
+    manage_card.create_ui_element(UI.ProxyPager, pager_id=PROXY_PAGER_ID, card_id=MANAGE_PAGER_ID, on_action=handle_row_action)
+    # Page 1: tokens (native, always visible)
     add_token_button = manage_card.create_ui_element(UI.Button, label="Add Token", color="primary", variant="solid", full_width=True)
     add_multi_button = manage_card.create_ui_element(UI.Button, label="Add Multiple", color="default", variant="bordered", full_width=True)
     refresh_button = manage_card.create_ui_element(UI.Button, label="Refresh", color="default", variant="flat", full_width=True)
 
     add_token_button.onClick = open_token_input_modal
     add_multi_button.onClick = open_multi_modal
-
-    # Page 2: rotating proxies (hidden until the card is paged over)
-    initial_proxy_settings = load_proxies()
-    rotation_select = manage_card.create_ui_element(
-        UI.Select, label="Rotation",
-        items=[{"id": key, "title": label} for key, label in PROXY_ROTATION_LABELS.items()],
-        selected_items=[initial_proxy_settings["rotation"]], mode="single", full_width=True,
-        visible=False,
-    )
-    proxy_toggle = manage_card.create_ui_element(
-        UI.Toggle, label="Route accounts through proxies",
-        checked=bool(initial_proxy_settings["enabled"]), visible=False,
-    )
-    add_proxy_button = manage_card.create_ui_element(UI.Button, label="Add Proxy", color="primary", variant="solid", full_width=True, visible=False)
-    test_all_button = manage_card.create_ui_element(UI.Button, label="Test All", color="default", variant="bordered", full_width=True, visible=False)
-    manage_card.create_ui_element(UI.ProxyPager, pager_id=PROXY_PAGER_ID, card_id=MANAGE_PAGER_ID, on_action=handle_row_action)
-
-    manage_page_one = (add_token_button, add_multi_button, refresh_button)
-    manage_page_two = (rotation_select, proxy_toggle, add_proxy_button, test_all_button)
-
-    def set_manage_page(value):
-        try:
-            page = 1 if int(str(value or "0").strip()) == 1 else 0
-        except ValueError:
-            page = 0
-        manage_page["page"] = page
-        for element in manage_page_one:
-            element.visible = page == 0
-        for element in manage_page_two:
-            element.visible = page == 1
-        _ui_refresh()
-
-    def on_rotation_change(selected):
-        choice = (selected or ["off"])[0]
-        choice = choice if choice in PROXY_ROTATION_LABELS else "off"
-        if update_proxy_settings(rotation=choice):
-            tab.toast("Rotation saved", f"{PROXY_ROTATION_LABELS[choice]}. Applies on each account's next connect.", "SUCCESS")
-        else:
-            tab.toast("Not saved", "Could not save the proxy file. Try again.", "ERROR")
-        _ui_refresh()
-
-    def on_proxy_toggle(checked):
-        enabled = bool(checked)
-        if update_proxy_settings(enabled=enabled):
-            tab.toast(
-                "Proxies on" if enabled else "Proxies off",
-                "Applies on each account's next connect." if enabled else "New connections go direct.",
-                "SUCCESS",
-            )
-        else:
-            tab.toast("Not saved", "Could not save the proxy file. Try again.", "ERROR")
-        _ui_refresh()
-
-    async def on_test_all():
-        if test_all_button.loading:
-            return
-        test_all_button.loading = True
-        try:
-            items = list(load_proxies()["proxies"])
-            if not items:
-                tab.toast("No proxies", "Add a proxy first.", "INFO")
-                return
-            good = 0
-            tested = 0
-            for index, item in enumerate(items):
-                if index:
-                    await asyncio.sleep(0.3)
-                if find_proxy(load_proxies(), item["id"]) is None:
-                    continue  # removed while the run was going
-                ok, _ = await _run_proxy_test(item)
-                tested += 1
-                good += 1 if ok else 0
-            tab.toast(
-                "Proxy test finished",
-                f"{good} valid, {tested - good} invalid of {tested}.",
-                "SUCCESS" if good else "ERROR",
-            )
-        finally:
-            test_all_button.loading = False
-
-    rotation_select.onChange = on_rotation_change
-    proxy_toggle.onChange = on_proxy_toggle
-    add_proxy_button.onClick = open_add_proxy_modal
-    test_all_button.onClick = on_test_all
 
     async def refresh_all():
         """Re-sync rows from gateway state. No REST /users/@me calls: a second
