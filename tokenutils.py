@@ -1,5 +1,21 @@
-# Token Utils V0.0.15 -multi-account session/presence manager for Nighty
+# Token Utils V0.0.16 -multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
+
+# --- V0.0.16 ---
+# - Dead tokens are now marked invalid deterministically instead of sitting on
+#   "Reconnecting" forever:
+#   * Server close codes are read again: aiohttp ends `async for` on CLOSE
+#     without yielding it, so 4004 used to fall straight through to a
+#     reconnect. The close code is now applied when the loop ends.
+#   * Consecutive identify-failure counter: every connection that sent a fresh
+#     IDENTIFY and ended without READY is a strike (reset on READY/RESUMED);
+#     3 strikes = marked invalid.
+#   * Mid-flight REST re-verify (GET /users/@me, the account's platform/TLS)
+#     on the 2nd strike: a 401 marks the token invalid at once.
+#   * A transport ERROR after login without READY counts toward the 3-strike
+#     login limit (4004 racing a transport error).
+#   * wake() refuses records already marked invalid.
+#   * op 9 handler breaks cleanly; our own close is no longer read as Discord's.
 
 # --- V0.0.15 ---
 # - Page 2 polish: the page-1 buttons (Add Token / Add Multiple / Refresh) are
@@ -212,7 +228,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.15"
+    SCRIPT_VERSION = "0.0.16"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -2909,6 +2925,18 @@ def token_utils_script():
             self._heartbeat_acknowledged = True
             self._terminal_failure = False
             self._login_timeouts = 0
+            # Dead-token net (V0.0.16): consecutive gateway connections that
+            # sent a fresh IDENTIFY (op 2) and ended without READY. Reset on
+            # READY/RESUMED; 3 strikes = marked invalid. _login_ws/_sent_identify
+            # record what the current connection sent (set in _send_login,
+            # cleared per connection in start_gateway). _local_close_ws marks a
+            # socket we closed ourselves, so its echoed close code is not read
+            # as Discord's verdict.
+            self._identify_failures = 0
+            self._sent_identify = False
+            self._login_ws = None
+            self._local_close_ws = None
+            self._rest_verified_dead = False
             self._last_logged_error = ""
 
             self.conn_status = "Idle"
@@ -3027,6 +3055,7 @@ def token_utils_script():
             self._cancel_login_timeout()
             old_ws = self.ws
             if old_ws is not None and not old_ws.closed:
+                self._local_close_ws = old_ws
                 try:
                     await old_ws.close(code=4000, message=b"platform/tls change")
                 except Exception:
@@ -3067,6 +3096,62 @@ def token_utils_script():
             update_saved_token(self.record_id, valid=False)
             _ui_refresh()
 
+        def _fail_dead_token(self, message):
+            """Terminal: mark the record invalid and stop every retry path."""
+            self._terminal_failure = True
+            self._cancel_login_timeout()
+            self._mark_invalid()
+            self._set_conn("Token rejected", message)
+
+        def _note_identify_failure(self):
+            """A connection that sent IDENTIFY ended without READY. Catches every
+            dead-token variant (4004 read as a transport ERROR, silent drops,
+            refused gateways): 2nd strike runs a one-shot REST check, 3rd strike
+            marks the token invalid."""
+            self._identify_failures += 1
+            count = self._identify_failures
+            print(f"{LOG_PREFIX} {self.name}: sign-in failed ({count}/3).", type_="ERROR")
+            if count >= 3:
+                self._fail_dead_token("Discord refused this token 3 times - marked invalid.")
+            elif count == 2 and not self._rest_verified_dead:
+                self._rest_verified_dead = True
+                safe_create_task(self._rest_recheck_token())
+
+        async def _rest_recheck_token(self):
+            """One-shot GET /users/@me with the account's platform/TLS. A 401
+            kills the session at once instead of waiting for a 3rd gateway try."""
+            try:
+                ok, _payload, error_message = await verify_token(
+                    self.token,
+                    platform=self.platform,
+                    device_vendor_id=self.device_vendor_id or None,
+                    tls_profile=self.tls_profile,
+                    proxy_id=self.proxy_id or None,
+                )
+            except Exception as error:
+                print(f"{LOG_PREFIX} {self.name}: token re-check failed: {error}", type_="ERROR")
+                return
+            if self._terminal_failure or self._closing:
+                return
+            if ok:
+                # REST says the token is alive: the gateway failures were not a
+                # dead token. Restart the strike count (this check runs once).
+                self._identify_failures = 0
+                return
+            if not str(error_message or "").startswith("Discord rejected this token"):
+                return  # network/429/other: let the strike counter decide.
+            self._fail_dead_token("Discord rejected this token (401). It was marked invalid and will not be retried.")
+            if self.reconnect_task and not self.reconnect_task.done():
+                self.reconnect_task.cancel()
+            self.reconnect_task = None
+            live_ws = self.ws
+            if live_ws is not None and not live_ws.closed:
+                self._local_close_ws = live_ws
+                try:
+                    await live_ws.close(code=1000, message=b"Token rejected")
+                except Exception:
+                    pass
+
         def _cancel_login_timeout(self):
             task = self.login_timeout_task
             if task and not task.done():
@@ -3102,12 +3187,15 @@ def token_utils_script():
 
         # ---- gateway handshake ----
         async def _send_login(self, gateway_ws):
+            self._login_ws = gateway_ws
             if self._resume_on_hello and self.session_id and self.sequence is not None:
+                self._sent_identify = False
                 await gateway_ws.send_json({
                     "op": 6,
                     "d": {"token": self.token, "session_id": self.session_id, "seq": self.sequence},
                 })
             else:
+                self._sent_identify = True
                 vendor_id = self._ensure_device_vendor_id() if self.platform == "mobile" else None
                 await gateway_ws.send_json({
                     "op": 2,
@@ -3145,6 +3233,7 @@ def token_utils_script():
                                 "Reconnecting",
                                 "Discord did not finish signing this account in. Opening a fresh connection.",
                             )
+                        self._local_close_ws = gateway_ws
                         try:
                             await gateway_ws.close(code=4000, message=b"Login timeout")
                         except Exception:
@@ -3199,6 +3288,7 @@ def token_utils_script():
                             )
                             stale_ws = self.ws
                             if stale_ws and not stale_ws.closed:
+                                self._local_close_ws = stale_ws
                                 try:
                                     await stale_ws.close(code=4000, message=b"Connecting watchdog")
                                 except Exception:
@@ -3259,6 +3349,12 @@ def token_utils_script():
                 # Hold the stagger lock only for the 5.25s wait, not across the
                 # websocket handshake, exactly like VC Manager.
                 await wait_for_gateway_start_slot()
+                if self._terminal_failure:
+                    # Marked dead (e.g. REST 401 re-check) while waiting.
+                    return False
+                # New connection: nothing sent on it yet.
+                self._sent_identify = False
+                self._login_ws = None
 
                 resume_base = self._normalise_gateway_base(self.resume_gateway_url)
                 gateway_bases = [resume_base]
@@ -3368,6 +3464,7 @@ def token_utils_script():
                     if not self._heartbeat_acknowledged:
                         self._retry_delay = 5
                         self._set_conn("Reconnecting", "Discord stopped acknowledging this account's heartbeat. Opening a fresh connection.")
+                        self._local_close_ws = gateway_ws
                         await gateway_ws.close(code=4000, message=b"Heartbeat ACK timeout")
                         return
                     self._heartbeat_acknowledged = False
@@ -3379,9 +3476,36 @@ def token_utils_script():
                 if not self._closing:
                     print(f"{LOG_PREFIX} Heartbeat stopped for {self.name}: {error}", type_="ERROR")
 
+        def _handle_server_close(self, gateway_ws, transport_error=False):
+            """Apply the socket's close code (4004 etc.) and set the row status.
+            Returns should_reconnect."""
+            if self._terminal_failure:
+                # Already marked dead (e.g. login-timeout limit): keep the
+                # "Token rejected" row and stop here.
+                return False
+            close_code = getattr(gateway_ws, "close_code", None)
+            parking = self._parking
+            status, message, should_reconnect, retry_delay = self._close_info(close_code)
+            code_value = self._normalise_close_code(close_code)
+            if not parking and code_value in (4007, 4009, 4000):
+                self._clear_gateway_session()
+            if not parking and code_value in (4004, 4010, 4011, 4012, 4013, 4014):
+                self._mark_invalid()
+            if not should_reconnect:
+                self._terminal_failure = True
+            self._retry_delay = retry_delay
+            if parking:
+                # park() owns the final state; the loop must not flip the row
+                # to Reconnecting or reschedule.
+                return should_reconnect
+            if transport_error or close_code or not self._closing:
+                self._set_conn(status, message)
+            return should_reconnect
+
         async def _gateway_loop(self, gateway_ws, gateway_generation):
             should_reconnect = True
             gateway_heartbeat_task = None
+            ready_seen = False
             try:
                 async for msg in gateway_ws:
                     if msg.type == aiohttp.WSMsgType.TEXT:
@@ -3420,11 +3544,15 @@ def token_utils_script():
                             self.name = self.display_name or self.username or self.name
                             self._reconnect_attempts = 0
                             self._login_timeouts = 0
+                            self._identify_failures = 0
+                            ready_seen = True
                             self._mark_ready()
                         elif t == "RESUMED":
                             self._cancel_login_timeout()
                             self._reconnect_attempts = 0
                             self._login_timeouts = 0
+                            self._identify_failures = 0
+                            ready_seen = True
                             self._set_conn("Ready")
                             # RESUME (op 6) carries no presence: re-send the
                             # online/idle/dnd status so a change made while parked
@@ -3433,59 +3561,64 @@ def token_utils_script():
                             safe_create_task(self.send_presence())
                         elif op == 7:
                             self._set_conn("Reconnecting")
+                            self._local_close_ws = gateway_ws
                             await gateway_ws.close()
+                            break
                         elif op == 9:
                             if not bool(d):
                                 self._clear_gateway_session()
                             self._retry_delay = 8
                             self._set_conn("Reconnecting")
+                            # Our own close (1000) must not be read back as
+                            # Discord's verdict: break now, the finally block
+                            # schedules the fresh IDENTIFY.
+                            self._local_close_ws = gateway_ws
                             await gateway_ws.close()
+                            break
                     elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSE):
-                        if self._terminal_failure:
-                            # Already marked dead (e.g. login-timeout limit):
-                            # keep the "Token rejected" row and stop here.
-                            should_reconnect = False
-                            break
-                        close_code = getattr(gateway_ws, "close_code", None)
-                        parking = self._parking
-                        status, message, should_reconnect, retry_delay = self._close_info(close_code)
-                        code_value = self._normalise_close_code(close_code)
-                        if not parking and code_value in (4007, 4009, 4000):
-                            self._clear_gateway_session()
-                        if not parking and code_value in (4004, 4010, 4011, 4012, 4013, 4014):
-                            self._mark_invalid()
-                        if not should_reconnect:
-                            self._terminal_failure = True
-                        self._retry_delay = retry_delay
-                        if parking:
-                            # park() owns the final state; the loop must not
-                            # flip the row to Reconnecting or reschedule.
-                            break
-                        if close_code or not self._closing:
-                            self._set_conn(status, message)
+                        # aiohttp normally ends `async for` on these (see the
+                        # else clause below); kept for safety.
+                        should_reconnect = self._handle_server_close(gateway_ws)
                         break
                     elif msg.type == aiohttp.WSMsgType.ERROR:
                         if self._terminal_failure:
                             should_reconnect = False
                             break
-                        close_code = getattr(gateway_ws, "close_code", None)
-                        parking = self._parking
-                        code_value = self._normalise_close_code(close_code)
-                        status, message, should_reconnect, retry_delay = self._close_info(close_code)
-                        if not parking and code_value in (4007, 4009, 4000):
-                            self._clear_gateway_session()
-                        if not parking and code_value in (4004, 4010, 4011, 4012, 4013, 4014):
-                            self._mark_invalid()
-                        if not should_reconnect:
-                            self._terminal_failure = True
-                        self._retry_delay = retry_delay
-                        if parking:
-                            break
                         exception = gateway_ws.exception()
                         if exception and not self._closing:
                             print(f"{LOG_PREFIX} {self.name} gateway transport error: {type(exception).__name__}: {exception}", type_="ERROR")
-                        self._set_conn(status, message)
+                        # A 4004 close can race a transport error and land here
+                        # with close_code None. If this connection sent its
+                        # login and never became ready, count it as a failed
+                        # sign-in, same 3-strike limit as the login timeout.
+                        if (
+                            not self._parking
+                            and not self._closing
+                            and not ready_seen
+                            and not self.online
+                            and self._login_ws is gateway_ws
+                        ):
+                            self._login_timeouts += 1
+                            if self._login_timeouts >= 3:
+                                self._fail_dead_token("Discord never finished signing in - token marked invalid.")
+                                should_reconnect = False
+                                break
+                        should_reconnect = self._handle_server_close(gateway_ws, transport_error=True)
                         break
+                else:
+                    # aiohttp's `async for` stops on CLOSE/CLOSED without
+                    # yielding the message, so a server close (4004, 4008, ...)
+                    # lands here. Before V0.0.16 this path skipped the close
+                    # code entirely, so 4004 only ever reconnected.
+                    if self._terminal_failure:
+                        should_reconnect = False
+                    elif self._local_close_ws is gateway_ws:
+                        # We closed it (op 7, login timeout, heartbeat,
+                        # watchdog, platform change): the closer set the status
+                        # and retry delay already.
+                        pass
+                    else:
+                        should_reconnect = self._handle_server_close(gateway_ws)
             except asyncio.CancelledError:
                 should_reconnect = False
                 raise
@@ -3510,6 +3643,17 @@ def token_utils_script():
                     self.heartbeat_task = None
                 if self.ws is gateway_ws:
                     self._cancel_login_timeout()
+                if (
+                    self._gateway_generation == gateway_generation
+                    and not ready_seen
+                    and self._login_ws is gateway_ws
+                    and self._sent_identify
+                    and not self._closing
+                    and not self._parking
+                    and not self._terminal_failure
+                ):
+                    # A fresh IDENTIFY ended without READY: one strike.
+                    self._note_identify_failure()
                 _ui_refresh()
                 if is_current_generation and not self._closing and not self._parking and should_reconnect and not self._terminal_failure:
                     self._reconnect_attempts += 1
@@ -3564,7 +3708,20 @@ def token_utils_script():
             _ui_refresh()
 
         def wake(self):
-            """Re-enable after park(): resume the stored gateway session."""
+            """Re-enable after park(): resume the stored gateway session.
+            Refuses a record already marked invalid so a dead token is never
+            re-armed."""
+            record = find_token(load_tokens(), self.record_id) if self.record_id else None
+            if record is not None and not record.get("valid", True):
+                self._terminal_failure = True
+                self._set_conn(
+                    "Token rejected",
+                    "This token was marked invalid. Delete it and add a fresh one.",
+                )
+                return False
+            self._identify_failures = 0
+            self._login_timeouts = 0
+            self._rest_verified_dead = False
             self._closing = False
             self._terminal_failure = False
             self._starting = False
@@ -3572,6 +3729,7 @@ def token_utils_script():
             self._retry_delay = None
             self._resume_on_hello = bool(self.session_id and self.sequence is not None)
             safe_create_task(self.start_gateway())
+            return True
 
     # ==================== SESSION MANAGEMENT ====================
     def start_session(record):
@@ -4152,7 +4310,8 @@ def token_utils_script():
                 if session is not None and session.session_id and not session._terminal_failure:
                     # Parked earlier: RESUME instead of a fresh IDENTIFY so
                     # Discord's anti-abuse does not invalidate the token.
-                    session.wake()
+                    if session.wake() is False:
+                        tab.toast("Can't enable", "This token is invalid. Delete it and add a fresh one.", "ERROR")
                 else:
                     fresh = find_token(load_tokens(), tid)
                     if fresh and fresh.get("valid", True):
