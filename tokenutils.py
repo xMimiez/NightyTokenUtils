@@ -1,5 +1,24 @@
-# Token Utils V0.0.10 - multi-account session/presence manager for Nighty
+# Token Utils V0.0.13 -multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
+
+# --- V0.0.13 ---
+# - Rotating proxy manager. The Token Management card is now paged (same
+#   counter + < > chrome as the accounts table, top-right of the card):
+#   page 1 = Add Token / Add Multiple / Refresh, page 2 = Rotating Proxies.
+# - Proxy list (8 per page) with a Valid / Invalid / Unchecked tag and per-row
+#   Test / Remove. "Add Proxy" bulk-adds one proxy per line
+#   (http://[user:pass@]host:port, bare host:port, or host:port:user:pass),
+#   deduped. "Test All" checks each proxy sequentially (0.3s apart) with an 8s
+#   GET https://discord.com/api/v10/gateway through the proxy.
+# - Rotation (Off / Round-robin / Random) + a "Route accounts through proxies"
+#   switch, persisted in json/tokenutils_proxies.json. When on, every gateway
+#   (re)connect and the REST calls (token verify, custom status) pick the next
+#   valid proxy (tested-valid first, unchecked as fallback). A proxy that fails
+#   with a connection/proxy error is marked Invalid and the attempt is retried
+#   once with the next proxy (or direct when none is left). Off or no usable
+#   proxy = direct connection, exactly as before.
+# - Sticky per-account override: an account record's "proxy_id" (empty =
+#   follow rotation) is honoured when the switch is on. No UI for it yet.
 
 # --- V0.0.10 ---
 # - Per-account platform changer, ported from VC Manager: each account can
@@ -32,6 +51,13 @@
 #   text still sticks) - verified live against a usable guild emoji.
 # - Presence activities are now always [] (custom status no longer rides in the
 #   IDENTIFY/RESUME/status presence); the online/idle/dnd presence re-send stays.
+
+# --- V0.0.12 ---
+# - Update notice is now a non-modal bottom-right card (fixed div, not a
+#   top-layer <dialog>/showModal), so it never covers or fights VC Manager's
+#   centered update popup. No backdrop or focus trap; Escape or "Later" closes
+#   it; only one card at a time; full-width at the bottom on narrow screens.
+#   The render callback / Dismiss fallback is unchanged.
 
 # --- V0.0.9 ---
 # - Fix: on fresh installs the tab showed raw NTU::{...} placeholder text
@@ -120,7 +146,8 @@
 # - Display cards use CUI custom elements; every button, select and input a phone
 #   has to tap is a native Nighty control. One stacked column, full-width cards.
 # - Update notice: once per load, reads SCRIPT_VERSION from the project's main
-#   branch and shows a Later / Open repository dialog when a newer version exists.
+#   branch and shows a non-modal bottom-right Later / Open repository card when a
+#   newer version exists.
 #   Nothing is downloaded or run. Raw tokens are never written to the log.
 
 @nightyScript(
@@ -166,7 +193,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.11"
+    SCRIPT_VERSION = "0.0.13"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -525,6 +552,7 @@ def token_utils_script():
         platform="desktop",
         device_vendor_id=None,
         tls_profile="default",
+        proxy_id=None,
     ):
         """Apply (or clear) a custom status the way the real Discord client does:
         PATCH /users/@me/settings with {"custom_status": {...}}. Verified live to
@@ -551,7 +579,8 @@ def token_utils_script():
         tls_ctx = build_tls_context(tls_profile)
         timeout = aiohttp.ClientTimeout(total=12)
         body = json.dumps({"custom_status": custom_status})
-        try:
+
+        async def attempt(proxy_url):
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.patch(
                     "https://discord.com/api/v10/users/@me/settings",
@@ -559,6 +588,7 @@ def token_utils_script():
                     data=body,
                     allow_redirects=False,
                     ssl=tls_ctx,
+                    proxy=proxy_url,
                 ) as response:
                     status = response.status
                     if status == 200:
@@ -571,12 +601,15 @@ def token_utils_script():
                     except Exception:
                         message = ""
                     return False, status, message or f"Discord returned HTTP {status}."
+
+        try:
+            return await run_with_proxy(proxy_id, attempt)
         except asyncio.TimeoutError:
             return False, 0, "Request timed out."
         except Exception as error:
             return False, 0, str(error)
 
-    async def verify_token(token_value, platform="desktop", device_vendor_id=None, tls_profile="default"):
+    async def verify_token(token_value, platform="desktop", device_vendor_id=None, tls_profile="default", proxy_id=None):
         """Verify a token via REST GET /users/@me before saving or opening the
         gateway, exactly like VC Manager (verify_discord_token). Returns
         (ok, payload, error_message). Uses its own short-lived ClientSession with
@@ -588,13 +621,15 @@ def token_utils_script():
         )
         tls_ctx = build_tls_context(tls_profile)
         timeout = aiohttp.ClientTimeout(total=12)
-        try:
+
+        async def attempt(proxy_url):
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.get(
                     "https://discord.com/api/v10/users/@me",
                     headers=headers,
                     allow_redirects=False,
                     ssl=tls_ctx,
+                    proxy=proxy_url,
                 ) as response:
                     try:
                         payload = await response.json(content_type=None)
@@ -614,6 +649,9 @@ def token_utils_script():
                     if response.status == 429:
                         return False, None, "Discord rate-limited token verification. Wait a minute and try again."
                     return False, None, f"Discord could not verify this account (HTTP {response.status})."
+
+        try:
+            return await run_with_proxy(proxy_id, attempt)
         except asyncio.TimeoutError:
             return False, None, "Discord did not answer the token check. Check your connection and try again."
         except Exception as error:
@@ -736,6 +774,238 @@ def token_utils_script():
                 return False
             item.update(changes)
             return save_tokens(data)
+
+    # ==================== ROTATING PROXIES ====================
+    # Stored next to the tokens file: {"proxies": [...], "rotation": "off" |
+    # "round" | "random", "enabled": bool}. A proxy record is
+    # {"id", "proxy": "http://[user:pass@]host:port", "valid": None | True |
+    # False, "last_checked": iso or ""}. Proxy URLs (which may carry
+    # credentials) are never written to the log; only a masked form is shown.
+    PROXIES_PATH = TOKENS_PATH.with_name("tokenutils_proxies.json")
+    PROXY_ROTATION_LABELS = {"off": "Off", "round": "Round-robin", "random": "Random"}
+    PROXY_TEST_URL = "https://discord.com/api/v10/gateway"
+    # Round-robin counter (one per script load) + rows currently being tested.
+    proxy_runtime = {"rr": 0, "testing": set()}
+
+    def _default_proxy_settings():
+        return {"proxies": [], "rotation": "off", "enabled": False}
+
+    def _normalise_proxy_settings(data):
+        if not isinstance(data, dict):
+            raise ValueError("Proxy data must be an object")
+        raw = data.get("proxies", [])
+        if not isinstance(raw, list):
+            raise ValueError("Proxy data must contain a proxies list")
+        proxies = []
+        for item in raw:
+            if not isinstance(item, dict) or not str(item.get("proxy") or "").strip():
+                continue
+            item["id"] = str(item.get("id") or "") or uuid.uuid4().hex
+            item["proxy"] = str(item.get("proxy") or "").strip()
+            if item.get("valid") not in (True, False, None):
+                item["valid"] = None
+            item["last_checked"] = str(item.get("last_checked") or "")
+            proxies.append(item)
+        data["proxies"] = proxies
+        if data.get("rotation") not in PROXY_ROTATION_LABELS:
+            data["rotation"] = "off"
+        data["enabled"] = bool(data.get("enabled", False))
+        return data
+
+    def load_proxies():
+        """Thread-safe read of the proxy settings; backs up broken files."""
+        with file_lock:
+            try:
+                if PROXIES_PATH.exists():
+                    with open(PROXIES_PATH, "r", encoding="utf-8") as handle:
+                        return _normalise_proxy_settings(json.load(handle))
+                return _default_proxy_settings()
+            except Exception as error:
+                print(f"{LOG_PREFIX} Error loading proxies: {error}", type_="ERROR")
+                backup_broken_file(PROXIES_PATH)
+                return _default_proxy_settings()
+
+    def save_proxies(data):
+        """Thread-safe atomic write (same pattern as save_tokens)."""
+        with file_lock:
+            tmp = None
+            try:
+                tmp = PROXIES_PATH.with_name(f"{PROXIES_PATH.name}.{uuid.uuid4().hex}.tmp")
+                with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+                    json.dump(data, handle, indent=4, ensure_ascii=False)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp, PROXIES_PATH)
+                        return True
+                    except PermissionError:
+                        time.sleep(0.08 * (attempt + 1))
+                with open(PROXIES_PATH, "w", encoding="utf-8", newline="\n") as handle:
+                    json.dump(data, handle, indent=4, ensure_ascii=False)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                return True
+            except Exception as error:
+                print(f"{LOG_PREFIX} Error saving proxies: {error}", type_="ERROR")
+                return False
+            finally:
+                if tmp and tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+
+    def update_proxy_settings(**changes):
+        with file_lock:
+            data = load_proxies()
+            data.update(changes)
+            return save_proxies(data)
+
+    def normalize_proxy_line(line):
+        """One pasted line -> "scheme://[user:pass@]host:port", or "" when it is
+        not a usable HTTP(S) proxy. Accepts http(s)://[user:pass@]host:port,
+        bare [user:pass@]host:port (http:// is assumed) and host:port:user:pass."""
+        from urllib.parse import urlsplit
+        raw = str(line or "").strip().strip('"').strip("'")
+        if not raw:
+            return ""
+        if "://" not in raw:
+            parts = raw.split(":")
+            if "@" not in raw and len(parts) == 4 and parts[1].isdigit():
+                raw = f"{parts[2]}:{parts[3]}@{parts[0]}:{parts[1]}"
+            raw = "http://" + raw
+        try:
+            parsed = urlsplit(raw)
+            scheme = parsed.scheme.lower()
+            port = parsed.port
+        except ValueError:
+            return ""
+        if scheme not in ("http", "https") or not parsed.hostname or not port:
+            return ""
+        netloc = parsed.netloc.rsplit("@", 1)
+        host_part = netloc[-1]
+        userinfo = netloc[0] if len(netloc) == 2 else ""
+        return f"{scheme}://{userinfo + '@' if userinfo else ''}{host_part}"
+
+    def mask_proxy(proxy_url):
+        """Display form with the password hidden."""
+        from urllib.parse import urlsplit
+        try:
+            parsed = urlsplit(str(proxy_url or ""))
+            netloc = parsed.netloc.rsplit("@", 1)
+            if len(netloc) == 2:
+                user = netloc[0].split(":", 1)[0]
+                return f"{parsed.scheme}://{user}:{'*' * 4}@{netloc[1]}"
+            return f"{parsed.scheme}://{netloc[0]}"
+        except Exception:
+            return "proxy"
+
+    def find_proxy(data, proxy_id):
+        proxy_id = str(proxy_id or "")
+        for item in data.get("proxies", []):
+            if item.get("id") == proxy_id:
+                return item
+        return None
+
+    def set_proxy_result(proxy_id, valid):
+        """Store a test/connection outcome on one proxy and repaint the list."""
+        changed = False
+        with file_lock:
+            data = load_proxies()
+            item = find_proxy(data, proxy_id)
+            if item is not None:
+                item["valid"] = valid
+                item["last_checked"] = datetime.now(timezone.utc).isoformat()
+                changed = save_proxies(data)
+        if changed:
+            _ui_refresh()
+        return changed
+
+    def pick_proxy(sticky_id="", exclude=()):
+        """Choose the proxy for one connection. Returns (proxy_id, proxy_url) or
+        (None, None) for a direct connection.
+        - The "Route accounts through proxies" switch off -> direct.
+        - A sticky per-account proxy_id is used when it exists and is not
+          marked Invalid.
+        - Otherwise rotation: "off" -> direct; "round" -> the next proxy from a
+          round-robin counter; "random" -> a random one. The pool is the
+          tested-valid proxies, or the unchecked ones when none are valid yet.
+          No usable proxy -> direct."""
+        data = load_proxies()
+        if not data.get("enabled"):
+            return None, None
+        excluded = {str(value) for value in exclude if value}
+        proxies = [item for item in data["proxies"] if item["id"] not in excluded]
+        sticky_id = str(sticky_id or "")
+        if sticky_id:
+            for item in proxies:
+                if item["id"] == sticky_id and item.get("valid") is not False:
+                    return item["id"], item["proxy"]
+        mode = data.get("rotation")
+        if mode not in ("round", "random"):
+            return None, None
+        pool = [item for item in proxies if item.get("valid") is True]
+        if not pool:
+            pool = [item for item in proxies if item.get("valid") is None]
+        if not pool:
+            return None, None
+        if mode == "random":
+            choice = random.choice(pool)
+        else:
+            choice = pool[proxy_runtime["rr"] % len(pool)]
+            proxy_runtime["rr"] += 1
+        return choice["id"], choice["proxy"]
+
+    _PROXY_ERROR_TYPES = tuple(
+        kind for kind in (
+            getattr(aiohttp, "ClientProxyConnectionError", None),
+            getattr(aiohttp, "ClientHttpProxyError", None),
+            getattr(aiohttp, "ClientConnectionError", None),
+            ConnectionError,
+            OSError,
+            asyncio.TimeoutError,
+        ) if isinstance(kind, type)
+    )
+
+    def is_proxy_error(error):
+        """A connection-level failure while a proxy was in use. A websocket
+        handshake answer (Discord itself replied) never counts."""
+        if isinstance(error, aiohttp.WSServerHandshakeError):
+            return False
+        return isinstance(error, _PROXY_ERROR_TYPES)
+
+    async def run_with_proxy(sticky_id, attempt):
+        """Run attempt(proxy_url) through the picked proxy (None = direct). On a
+        proxy/connection error the proxy is marked Invalid and the call is
+        retried once with the next pick (direct when none is left)."""
+        proxy_id, proxy_url = pick_proxy(sticky_id)
+        try:
+            return await attempt(proxy_url)
+        except Exception as error:
+            if not proxy_url or not is_proxy_error(error):
+                raise
+            print(
+                f"{LOG_PREFIX} Proxy {mask_proxy(proxy_url)} failed ({type(error).__name__}); "
+                "marked invalid, retrying with the next one.",
+                type_="ERROR",
+            )
+            set_proxy_result(proxy_id, False)
+            _, next_url = pick_proxy(sticky_id, exclude=(proxy_id,))
+            return await attempt(next_url)
+
+    async def test_proxy(proxy_url):
+        """GET /api/v10/gateway (no auth) THROUGH the proxy. 200 = the proxy
+        works and reaches Discord. 8s total. Returns (ok, detail)."""
+        timeout = aiohttp.ClientTimeout(total=8)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(PROXY_TEST_URL, proxy=proxy_url, allow_redirects=False) as response:
+                    return response.status == 200, f"HTTP {response.status}"
+        except asyncio.TimeoutError:
+            return False, "timed out"
+        except Exception as error:
+            return False, type(error).__name__
 
     # ==================== TOKEN SYNTAX CHECK ====================
     # token_shaped is only a cheap structural pre-filter in front of the REST
@@ -1289,6 +1559,12 @@ def token_utils_script():
     .ntu-btn-on{background:rgba(35,165,90,.22);border-color:rgba(35,165,90,.45)}
     .ntu-btn-off{background:rgba(242,63,67,.16);border-color:rgba(242,63,67,.4)}
     .ntu-btn-menu{width:32px;height:32px;padding:0;display:inline-flex;align-items:center;justify-content:center;font-size:16px;flex:0 0 auto}
+    .ntu-cp{position:relative;padding-right:118px;min-height:40px}
+    .ntu-cp .ntu-acc-top{top:2px}
+    .ntu-cp[data-page="1"] .ntu-cp-p0{display:none}
+    .ntu-cp:not([data-page="1"]) .ntu-cp-p1{display:none}
+    .ntu-acc-head.ntu-px-grid,.ntu-acc-row.ntu-px-row{grid-template-columns:minmax(180px,2.2fr) 110px minmax(150px,1fr)}
+    .ntu-px-str{font-family:ui-monospace,Consolas,monospace;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
     .ntu-acc-empty{padding:26px;text-align:center;font-size:13px;color:#94a3b8;border:1px dashed rgba(255,255,255,.12);border-radius:10px;margin-top:4px}
     .ntu-ov{position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;padding:14px;
       background:rgba(0,0,0,.72);backdrop-filter:blur(5px)}
@@ -1319,6 +1595,7 @@ def token_utils_script():
       .ntu-acc-row{grid-template-columns:1fr 1fr;gap:10px 14px;margin-bottom:10px;border:1px solid rgba(255,255,255,.08);border-radius:12px}
       .ntu-acc-id{grid-column:1 / -1}
       .ntu-ctrls{grid-column:1 / -1}
+      .ntu-acc-row.ntu-px-row{grid-template-columns:1fr}
     }
     @media (max-width:480px){
       .ntu-acc-row{grid-template-columns:1fr}
@@ -1347,6 +1624,8 @@ def token_utils_script():
         setText('label', s.label || '');
         setText('sub', s.sub || '');
         setText('totals', s.totals || '');
+        setText('proxy_sub', s.proxy_sub || '');
+        if(s.card_pager_id && window.ntuCardPager) window.ntuCardPager.serverSet(s.card_pager_id, s.card_page || 0);
       };
       U.update = function(s){ U.state = s; U.apply(); };
 
@@ -1519,9 +1798,159 @@ def token_utils_script():
         });
       };
 
+      // ---------- card pager (Token Management: page 1 tokens / page 2 proxies) ----------
+      // Native Nighty controls are shown/hidden server-side (their visible
+      // property) via the 'card-page' action; CUI parts tagged
+      // data-ntu-cardpage-of / data-ntu-cardpage are toggled here in JS only.
+      var C = window.ntuCardPager = window.ntuCardPager || { states:{} };
+      C.states = C.states || {};
+      C.get = function(id){
+        var s = C.states[id];
+        if(!s){ s = C.states[id] = { page:0, pages:2, localAt:0 }; }
+        return s;
+      };
+      C.apply = function(id){
+        var s = C.get(id);
+        var root = document.getElementById(id);
+        if(root){
+          if(root.getAttribute('data-page') !== String(s.page)) root.setAttribute('data-page', String(s.page));
+          var counter = root.querySelector('[data-ntu-counter]');
+          var txt = (s.page+1) + ' / ' + s.pages;
+          if(counter && counter.textContent !== txt) counter.textContent = txt;
+          var prev = root.querySelector('[data-ntu-prev]'); if(prev) prev.disabled = s.page === 0;
+          var next = root.querySelector('[data-ntu-next]'); if(next) next.disabled = s.page >= s.pages-1;
+        }
+        var parts = document.querySelectorAll('[data-ntu-cardpage-of="'+id+'"]');
+        for(var i=0;i<parts.length;i++){
+          var want = parts[i].getAttribute('data-ntu-cardpage') === String(s.page) ? '' : 'none';
+          if(parts[i].style.display !== want) parts[i].style.display = want;
+        }
+      };
+      C.move = function(id, dir){
+        var s = C.get(id);
+        var np = Math.min(Math.max(0, s.page + dir), s.pages-1);
+        if(np === s.page) return;
+        s.page = np; s.localAt = Date.now();
+        C.apply(id);
+        A.rowAction(id, id, 'card-page', np);
+      };
+      C.serverSet = function(id, page){
+        var s = C.get(id);
+        // A local click wins for a moment so a stale push cannot snap it back
+        // before Python has applied it.
+        if(Date.now() - (s.localAt||0) < 2500){ C.apply(id); return; }
+        s.page = Math.min(Math.max(0, parseInt(page,10) || 0), s.pages-1);
+        C.apply(id);
+      };
+      C.ensure = function(){ Object.keys(C.states).forEach(C.apply); };
+
+      // ---------- proxy pager ----------
+      var P = window.ntuProxies = window.ntuProxies || { states:{} };
+      P.states = P.states || {};
+      P.pageSize = 8;
+      P.COLORS = { valid:'#23a55a', invalid:'#f23f43', unchecked:'#8a8f98', testing:'#f0b232' };
+      P.update = function(pagerId, rows){
+        var prev = P.states[pagerId] || { page:0 };
+        prev.rows = Array.isArray(rows) ? rows : [];
+        var totalPages = Math.max(1, Math.ceil(prev.rows.length / P.pageSize));
+        prev.page = Math.min(Math.max(0, prev.page||0), totalPages-1);
+        prev.sig = JSON.stringify(prev.rows) + '|' + prev.page;
+        P.states[pagerId] = prev;
+        P.render(pagerId);
+      };
+      P.move = function(pagerId, dir){
+        var s = P.states[pagerId]; if(!s) return;
+        var totalPages = Math.max(1, Math.ceil((s.rows||[]).length / P.pageSize));
+        s.page = Math.min(Math.max(0, (s.page||0)+dir), totalPages-1);
+        s.sig = JSON.stringify(s.rows) + '|' + s.page;
+        P.render(pagerId);
+      };
+      P.render = function(pagerId){
+        var root = document.getElementById(pagerId); if(!root) return;
+        var state = P.states[pagerId] || { rows:[], page:0 };
+        var rows = Array.isArray(state.rows) ? state.rows : [];
+        var totalPages = Math.max(1, Math.ceil(rows.length / P.pageSize));
+        state.page = Math.min(Math.max(0, state.page||0), totalPages-1);
+        root.dataset.ntuSig = state.sig || '';
+
+        var counter = root.querySelector('[data-ntu-counter]');
+        var prev = root.querySelector('[data-ntu-prev]');
+        var next = root.querySelector('[data-ntu-next]');
+        var body = root.querySelector('[data-ntu-rows]');
+        if(!counter || !prev || !next || !body) return;
+        counter.textContent = (state.page+1) + ' / ' + totalPages;
+        prev.disabled = state.page === 0;
+        next.disabled = state.page >= totalPages-1;
+        clearEl(body);
+
+        if(rows.length === 0){
+          var empty = document.createElement('div');
+          empty.className = 'ntu-acc-empty';
+          empty.textContent = 'No proxies yet. Use "Add Proxy" above.';
+          body.appendChild(empty);
+          return;
+        }
+
+        rows.slice(state.page*P.pageSize, (state.page+1)*P.pageSize).forEach(function(item){
+          var row = document.createElement('div');
+          row.className = 'ntu-acc-row ntu-px-row';
+
+          var str = document.createElement('div');
+          str.className = 'ntu-px-str';
+          str.textContent = item.display || '';
+          str.title = item.display || '';
+
+          var key = item.testing ? 'testing' : (item.valid === true ? 'valid' : (item.valid === false ? 'invalid' : 'unchecked'));
+          var color = P.COLORS[key];
+          var tag = document.createElement('span');
+          tag.className = 'ntu-tag';
+          tag.style.color = color;
+          tag.style.background = 'rgba(148,163,184,.12)';
+          if(item.last_checked) tag.title = 'Last checked: ' + item.last_checked;
+          var tdot = document.createElement('span');
+          tdot.className = 'ntu-dot';
+          tdot.style.background = color;
+          var tlabel = document.createElement('span');
+          tlabel.textContent = ({testing:'Testing...', valid:'Valid', invalid:'Invalid', unchecked:'Unchecked'})[key];
+          tag.appendChild(tdot); tag.appendChild(tlabel);
+
+          var ctrls = document.createElement('div');
+          ctrls.className = 'ntu-ctrls';
+          var testBtn = document.createElement('button');
+          testBtn.type = 'button'; testBtn.className = 'ntu-btn';
+          testBtn.textContent = item.testing ? 'Testing...' : 'Test';
+          testBtn.disabled = !!item.testing;
+          testBtn.addEventListener('click', function(e){ e.stopPropagation(); A.rowAction(pagerId, item.id, 'proxy-test', ''); });
+          var rmBtn = document.createElement('button');
+          rmBtn.type = 'button'; rmBtn.className = 'ntu-btn ntu-btn-off'; rmBtn.textContent = 'Remove';
+          var armTimer = null;
+          rmBtn.addEventListener('click', function(e){
+            e.stopPropagation();
+            if(rmBtn.getAttribute('data-armed') !== '1'){
+              rmBtn.setAttribute('data-armed', '1'); rmBtn.textContent = 'Remove?';
+              armTimer = setTimeout(function(){ rmBtn.removeAttribute('data-armed'); rmBtn.textContent = 'Remove'; }, 3000);
+              return;
+            }
+            if(armTimer) clearTimeout(armTimer);
+            rmBtn.disabled = true; rmBtn.textContent = 'Removing...';
+            A.rowAction(pagerId, item.id, 'proxy-remove', '');
+          });
+          ctrls.appendChild(testBtn); ctrls.appendChild(rmBtn);
+
+          row.appendChild(str); row.appendChild(tag); row.appendChild(ctrls);
+          body.appendChild(row);
+        });
+      };
+      P.ensure = function(){
+        Object.keys(P.states).forEach(function(pid){
+          var r = document.getElementById(pid);
+          if(r && r.dataset.ntuSig !== (P.states[pid].sig || '')) P.render(pid);
+        });
+      };
+
       if(NS.timer) clearInterval(NS.timer);
-      NS.timer = setInterval(function(){ try { U.apply(); A.ensure(); } catch(e){} }, 1000);
-      try { U.apply(); A.ensure(); } catch(e){}
+      NS.timer = setInterval(function(){ try { U.apply(); A.ensure(); P.ensure(); C.ensure(); } catch(e){} }, 1000);
+      try { U.apply(); A.ensure(); P.ensure(); C.ensure(); } catch(e){}
     })();
     """
 
@@ -1661,7 +2090,7 @@ def token_utils_script():
 
     # Forward-declared; assigned once the UI exists. reeval repaints a page that
     # reconnected and lost its browser-side runtime.
-    ui_state = {"push_live": None, "push_rows": None}
+    ui_state = {"push_live": None, "push_rows": None, "push_proxies": None}
 
     def reeval_core():
         """Re-send the CUI bootstrap and repaint live data. Raises on failure.
@@ -1672,6 +2101,8 @@ def token_utils_script():
             ui_state["push_live"]()
         if callable(ui_state["push_rows"]):
             ui_state["push_rows"]()
+        if callable(ui_state["push_proxies"]):
+            ui_state["push_proxies"]()
 
     def reeval():
         try:
@@ -1833,6 +2264,17 @@ def token_utils_script():
             "A.update(id, rows);"
             "})(" + json.dumps(ACCOUNTS_PAGER_ID) + ", " + json.dumps(account_rows_payload()) + ")"
         )
+        evaluate_js(
+            "(function(id, rows){"
+            "var P = window.ntuProxies; if (!P || !P.update) return;"
+            "var root = document.getElementById(id); if (!root) return;"
+            "var s = P.states && P.states[id];"
+            "var body = root.querySelector('[data-ntu-rows]');"
+            "if (s && body && body.childNodes.length &&"
+            " root.dataset.ntuSig === JSON.stringify(rows) + '|' + (s.page || 0)) return;"
+            "P.update(id, rows);"
+            "})(" + json.dumps(PROXY_PAGER_ID) + ", " + json.dumps(proxy_rows_payload()) + ")"
+        )
 
     async def ui_bootstrap_heal_loop():
         started = time.monotonic()
@@ -1904,6 +2346,64 @@ def token_utils_script():
                     <button type="button" data-ntu-action-proxy onclick="${on_action}" style="display:none;"></button>
                     <div class="ntu-acc-head">
                         <span>Account</span><span>Status</span><span>Controls</span>
+                    </div>
+                    <div class="ntu-acc-rows" data-ntu-rows></div>
+                </div>
+            """
+
+    @cui_new(type="element")
+    class CardPager:
+        """Section header for the Token Management card with the same
+        counter + < > chrome as the accounts pager (top-right). Page 0 =
+        tokens, page 1 = rotating proxies (window.ntuCardPager)."""
+        _init_params = ["self", "pager_id", "on_action"]
+
+        def __init__(self, pager_id=None, on_action=None):
+            self.funcs = [on_action]
+            self.html = """
+                <div id="${data.pager_id}" class="ntu ntu-cp">
+                    <div class="ntu-acc-top">
+                        <span class="ntu-acc-counter" data-ntu-counter>1 / 2</span>
+                        <button type="button" class="ntu-acc-nav" data-ntu-prev onclick="window.ntuCardPager.move('${data.pager_id}', -1)" disabled>&lsaquo;</button>
+                        <button type="button" class="ntu-acc-nav" data-ntu-next onclick="window.ntuCardPager.move('${data.pager_id}', 1)">&rsaquo;</button>
+                    </div>
+                    <button type="button" data-ntu-action-proxy onclick="${on_action}" style="display:none;"></button>
+                    <div class="ntu-sec ntu-cp-p0">
+                        <div class="ntu-sec-bar"></div>
+                        <div>
+                            <div class="ntu-sec-t">Token Management</div>
+                            <div class="ntu-sec-s" data-ntu-k="totals">Loading...</div>
+                        </div>
+                    </div>
+                    <div class="ntu-sec ntu-cp-p1">
+                        <div class="ntu-sec-bar"></div>
+                        <div>
+                            <div class="ntu-sec-t">Rotating Proxies</div>
+                            <div class="ntu-sec-s" data-ntu-k="proxy_sub">Loading...</div>
+                        </div>
+                    </div>
+                </div>
+            """
+
+    @cui_new(type="element")
+    class ProxyPager:
+        """Proxy list for page 2 of the Token Management card. Same pager chrome
+        and CSS as AccountsPager; rows rendered by window.ntuProxies. Hidden in
+        JS (never via Nighty's visible flag) unless the card is on page 2."""
+        _init_params = ["self", "pager_id", "card_id", "on_action"]
+
+        def __init__(self, pager_id=None, card_id=None, on_action=None):
+            self.funcs = [on_action]
+            self.html = """
+                <div id="${data.pager_id}" class="ntu ntu-acc" data-ntu-cardpage-of="${data.card_id}" data-ntu-cardpage="1" style="display:none;">
+                    <div class="ntu-acc-top">
+                        <span class="ntu-acc-counter" data-ntu-counter>1 / 1</span>
+                        <button type="button" class="ntu-acc-nav" data-ntu-prev onclick="window.ntuProxies.move('${data.pager_id}', -1)">&lsaquo;</button>
+                        <button type="button" class="ntu-acc-nav" data-ntu-next onclick="window.ntuProxies.move('${data.pager_id}', 1)">&rsaquo;</button>
+                    </div>
+                    <button type="button" data-ntu-action-proxy onclick="${on_action}" style="display:none;"></button>
+                    <div class="ntu-acc-head ntu-px-grid">
+                        <span>Proxy</span><span>Status</span><span>Controls</span>
                     </div>
                     <div class="ntu-acc-rows" data-ntu-rows></div>
                 </div>
@@ -1999,6 +2499,50 @@ def token_utils_script():
                     errEl.style.display = 'none';
                     addBtn.disabled = true; addBtn.textContent = 'Checking...';
                     cb('token_utils_add_multi', '${data.popup_id}', val);
+                });
+                setTimeout(function(){ try { area.focus(); } catch(e){} }, 60);
+            """
+
+        def remove_js(self):
+            return "element.style.opacity = '0';"
+
+    @cui_new(type="callable", name="AddProxyModal")
+    class AddProxyModal:
+        _init_params = ["self", "popup_id"]
+
+        def __init__(self, popup_id=None):
+            self.html = """
+                <div style="position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;padding:14px;background:rgba(0,0,0,.72);backdrop-filter:blur(5px);">
+                    <div class="ntu-modal">
+                        <h3>Add Proxy</h3>
+                        <div class="ntu-modal-note">One HTTP(S) proxy per line: http://user:pass@host:port, host:port (http:// is assumed) or host:port:user:pass. Duplicates are skipped.</div>
+                        <textarea data-ntu-multi rows="8" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="http://user:pass@1.2.3.4:8080&#10;5.6.7.8:3128&#10;proxy.example.com:8000:user:pass"></textarea>
+                        <div class="ntu-modal-err" data-ntu-err></div>
+                        <div class="ntu-modal-row">
+                            <button type="button" class="ntu-mbtn" data-ntu-close>Cancel</button>
+                            <button type="button" class="ntu-mbtn ntu-mbtn-primary" data-ntu-add>Add</button>
+                        </div>
+                    </div>
+                </div>
+            """
+
+        def create_js(self):
+            return _POPUP_CB_JS + """
+                element.setAttribute('data-ntu-popup', '${data.popup_id}');
+                var area = element.querySelector('[data-ntu-multi]');
+                var addBtn = element.querySelector('[data-ntu-add]');
+                var errEl = element.querySelector('[data-ntu-err]');
+                var closed = false;
+                var onKey = function(e){ if(e.key === 'Escape') doClose(); };
+                function doClose(){ if(closed) return; closed = true; document.removeEventListener('keydown', onKey); if(element.remove) element.remove(); }
+                element.querySelectorAll('[data-ntu-close]').forEach(function(b){ b.addEventListener('click', doClose); });
+                document.addEventListener('keydown', onKey);
+                addBtn.addEventListener('click', function(){
+                    var val = area.value || '';
+                    if(!val.trim()){ errEl.textContent = 'Paste at least one proxy.'; errEl.style.display = 'block'; return; }
+                    errEl.style.display = 'none';
+                    addBtn.disabled = true; addBtn.textContent = 'Adding...';
+                    cb('token_utils_add_proxies', '${data.popup_id}', val);
                 });
                 setTimeout(function(){ try { area.focus(); } catch(e){} }, 60);
             """
@@ -2181,6 +2725,8 @@ def token_utils_script():
                 ui_state["push_live"]()
             if callable(ui_state["push_rows"]):
                 ui_state["push_rows"]()
+            if callable(ui_state["push_proxies"]):
+                ui_state["push_proxies"]()
         except Exception:
             pass
 
@@ -2222,6 +2768,10 @@ def token_utils_script():
             self.avatar_url = str(record.get("avatar_url") or "")
             self.custom_status_text = str(record.get("custom_status_text") or "")
             self.custom_status_emoji = clean_status_emoji(record.get("custom_status_emoji"))
+            # Sticky per-account proxy ("" = follow rotation) and the proxy the
+            # current connection went through (None = direct).
+            self.proxy_id = str(record.get("proxy_id") or "")
+            self.proxy_in_use = None
 
             self.ws = None
             self.http_session = None
@@ -2607,33 +3157,58 @@ def token_utils_script():
 
                 connection_error = None
                 self.ws = None
+                # Rotating proxy: each (re)connect picks the next proxy (or the
+                # sticky one). None = direct, exactly as before. A proxy that
+                # fails at the connection level is marked invalid and the
+                # connect is retried once with the next pick.
+                proxy_id, proxy_url = pick_proxy(self.proxy_id)
+                proxy_retried = False
                 for gateway_base in gateway_bases:
                     gateway_base = self._normalise_gateway_base(gateway_base)
                     gateway_url = f"{gateway_base.rstrip('/')}/?v=10&encoding=json"
-                    try:
-                        self.ws = await asyncio.wait_for(
-                            self.http_session.ws_connect(
-                                gateway_url,
-                                heartbeat=None,
-                                autoclose=True,
-                                autoping=True,
-                                max_msg_size=0,
-                                headers={"User-Agent": get_client_profile(self.platform)["user_agent"]},
-                                ssl=build_tls_context(self.tls_profile),
-                            ),
-                            timeout=20,
-                        )
-                        break
-                    except Exception as error:
-                        connection_error = error
-                        print(
-                            f"{LOG_PREFIX} {self.name} could not open {gateway_base}: "
-                            f"{type(error).__name__}: {error}",
-                            type_="ERROR",
-                        )
-                        if self._is_auth_handshake_error(error):
-                            # Unauthorized: another gateway host will not help.
+                    while True:
+                        connect_kwargs = {}
+                        if proxy_url:
+                            connect_kwargs["proxy"] = proxy_url
+                        try:
+                            self.ws = await asyncio.wait_for(
+                                self.http_session.ws_connect(
+                                    gateway_url,
+                                    heartbeat=None,
+                                    autoclose=True,
+                                    autoping=True,
+                                    max_msg_size=0,
+                                    headers={"User-Agent": get_client_profile(self.platform)["user_agent"]},
+                                    ssl=build_tls_context(self.tls_profile),
+                                    **connect_kwargs,
+                                ),
+                                timeout=20,
+                            )
+                            self.proxy_in_use = proxy_id if proxy_url else None
                             break
+                        except Exception as error:
+                            if proxy_url and not proxy_retried and is_proxy_error(error):
+                                proxy_retried = True
+                                print(
+                                    f"{LOG_PREFIX} {self.name}: proxy {mask_proxy(proxy_url)} failed "
+                                    f"({type(error).__name__}); marked invalid, retrying with the next one.",
+                                    type_="ERROR",
+                                )
+                                set_proxy_result(proxy_id, False)
+                                proxy_id, proxy_url = pick_proxy(self.proxy_id, exclude=(proxy_id,))
+                                continue
+                            connection_error = error
+                            print(
+                                f"{LOG_PREFIX} {self.name} could not open {gateway_base}: "
+                                f"{type(error).__name__}: {error}",
+                                type_="ERROR",
+                            )
+                            break
+                    if self.ws is not None:
+                        break
+                    if self._is_auth_handshake_error(connection_error):
+                        # Unauthorized: another gateway host will not help.
+                        break
 
                 if self.ws is None:
                     raise connection_error or ConnectionError("Discord Gateway connection failed")
@@ -3173,6 +3748,7 @@ def token_utils_script():
                 platform=normalize_platform(record.get("platform")),
                 device_vendor_id=str(record.get("device_vendor_id") or "") or None,
                 tls_profile=normalize_tls_profile(record.get("tls_profile")),
+                proxy_id=str(record.get("proxy_id") or ""),
             )
         except Exception as error:
             print(f"{LOG_PREFIX} Could not apply custom status for {record.get('name')}: {error}", type_="ERROR")
@@ -3256,9 +3832,111 @@ def token_utils_script():
             prefill=base64.b64encode(json.dumps(prefill, ensure_ascii=False).encode("utf-8")).decode("ascii"),
         )
 
+    # ==================== PROXY ACTIONS ====================
+    def open_add_proxy_modal():
+        tab.addproxymodal(popup_id="ntu-pop-" + uuid.uuid4().hex)
+
+    async def _do_add_proxies(popup_id, text):
+        parsed = []
+        bad = 0
+        for line in str(text or "").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            url = normalize_proxy_line(line)
+            if url:
+                parsed.append(url)
+            else:
+                bad += 1
+        if not parsed:
+            _popup_error(popup_id, "No usable proxies. Use http://[user:pass@]host:port, host:port or host:port:user:pass.")
+            return
+        added = 0
+        duplicates = 0
+        saved = True
+        with file_lock:
+            data = load_proxies()
+            existing = {item["proxy"] for item in data["proxies"]}
+            for url in parsed:
+                if url in existing:
+                    duplicates += 1
+                    continue
+                existing.add(url)
+                data["proxies"].append({"id": uuid.uuid4().hex, "proxy": url, "valid": None, "last_checked": ""})
+                added += 1
+            if added:
+                saved = save_proxies(data)
+        if not saved:
+            _popup_error(popup_id, "Could not save the proxy file. Try again.")
+            tab.toast("Not saved", "Could not save the proxy file. Try again.", "ERROR")
+            return
+        _close_popup(popup_id)
+        skipped = []
+        if duplicates:
+            skipped.append(f"{duplicates} duplicate")
+        if bad:
+            skipped.append(f"{bad} unreadable")
+        detail = ("Skipped " + ", ".join(skipped) + ". ") if skipped else ""
+        tab.toast(
+            f"Added {added} prox{'y' if added == 1 else 'ies'}",
+            detail + ("Use Test to check them." if added else ""),
+            "SUCCESS" if added else "INFO",
+        )
+        _ui_refresh()
+
+    def token_utils_add_proxies(popup_id, text):
+        safe_create_task(_do_add_proxies(popup_id, text))
+
+    async def _run_proxy_test(item):
+        """Test one proxy record, store the result, keep the row's Testing tag."""
+        pid = item["id"]
+        proxy_runtime["testing"].add(pid)
+        _ui_refresh()
+        try:
+            ok, detail = await test_proxy(item["proxy"])
+        finally:
+            proxy_runtime["testing"].discard(pid)
+        set_proxy_result(pid, bool(ok))
+        _ui_refresh()
+        return ok, detail
+
+    async def _do_proxy_action(action, pid, value):
+        pid = str(pid or "")
+        item = find_proxy(load_proxies(), pid)
+        if item is None:
+            _ui_refresh()
+            return
+        if action == "proxy-test":
+            if pid in proxy_runtime["testing"]:
+                return
+            ok, detail = await _run_proxy_test(item)
+            if ok:
+                tab.toast("Proxy valid", f"{mask_proxy(item['proxy'])} reaches Discord.", "SUCCESS")
+            else:
+                tab.toast("Proxy invalid", f"{mask_proxy(item['proxy'])}: {detail}.", "ERROR")
+        elif action == "proxy-remove":
+            removed = False
+            with file_lock:
+                data = load_proxies()
+                before = len(data["proxies"])
+                data["proxies"] = [entry for entry in data["proxies"] if entry["id"] != pid]
+                if len(data["proxies"]) != before:
+                    removed = save_proxies(data)
+            _ui_refresh()
+            if removed:
+                tab.toast("Proxy removed", mask_proxy(item["proxy"]), "SUCCESS")
+            else:
+                tab.toast("Not removed", "Could not save the proxy file. Try again.", "ERROR")
+
     # ==================== ROW ACTION DISPATCH ====================
     async def _do_row_action(action, tid, value):
         tid = str(tid or "")
+        if action == "card-page":
+            set_manage_page(value)
+            return
+        if action.startswith("proxy-"):
+            await _do_proxy_action(action, tid, value)
+            return
         data = load_tokens()
         record = find_token(data, tid)
         if record is None:
@@ -3366,6 +4044,10 @@ def token_utils_script():
 
     # ==================== LIVE STATE PUSH ====================
     ACCOUNTS_PAGER_ID = "ntu-accounts-pager"
+    MANAGE_PAGER_ID = "ntu-manage-pager"
+    PROXY_PAGER_ID = "ntu-proxy-pager"
+    # Token Management card page: 0 = tokens, 1 = rotating proxies.
+    manage_page = {"page": 0}
 
     def compute_stats():
         data = load_tokens()
@@ -3386,9 +4068,27 @@ def token_utils_script():
         invalid_word = "1 invalid token" if stats["invalid"] == 1 else f"{stats['invalid']} invalid tokens"
         sub = f"{stats['online']}/{stats['total']} accounts online · {invalid_word}"
         totals = f"Total tokens: {stats['total']} · Valid: {stats['valid']} · Invalid: {stats['invalid']}"
+        proxy_data = load_proxies()
+        proxy_list = proxy_data["proxies"]
+        proxy_valid = sum(1 for item in proxy_list if item.get("valid") is True)
+        proxy_invalid = sum(1 for item in proxy_list if item.get("valid") is False)
+        rotation_label = PROXY_ROTATION_LABELS.get(proxy_data["rotation"], "Off")
+        if not proxy_data["enabled"]:
+            routing = "routing off (direct)"
+        elif proxy_data["rotation"] == "off":
+            routing = "rotation off (sticky only)"
+        else:
+            routing = f"{rotation_label} rotation on"
+        proxy_sub = (
+            f"{len(proxy_list)} prox{'y' if len(proxy_list) == 1 else 'ies'} · "
+            f"{proxy_valid} valid · {proxy_invalid} invalid · {routing}"
+        )
         payload = {
             "sub": sub,
             "totals": totals,
+            "proxy_sub": proxy_sub,
+            "card_pager_id": MANAGE_PAGER_ID,
+            "card_page": manage_page["page"],
         }
         try:
             evaluate_js("window.ntuUI && window.ntuUI.update(" + json.dumps(payload) + ")")
@@ -3435,6 +4135,34 @@ def token_utils_script():
         except Exception as error:
             print(f"{LOG_PREFIX} Could not push account rows: {error}", type_="ERROR")
 
+    def proxy_rows_payload():
+        rows = []
+        for item in load_proxies()["proxies"]:
+            last = ""
+            if item.get("last_checked"):
+                try:
+                    last = datetime.fromisoformat(item["last_checked"]).astimezone().strftime("%b %d, %H:%M")
+                except Exception:
+                    last = ""
+            rows.append({
+                "id": item["id"],
+                "display": mask_proxy(item["proxy"]),
+                "valid": item.get("valid"),
+                "testing": item["id"] in proxy_runtime["testing"],
+                "last_checked": last,
+            })
+        return rows
+
+    def update_proxy_rows():
+        rows = proxy_rows_payload()
+        try:
+            evaluate_js(
+                "window.ntuProxies && window.ntuProxies.update("
+                + json.dumps(PROXY_PAGER_ID) + ", " + json.dumps(rows) + ")"
+            )
+        except Exception as error:
+            print(f"{LOG_PREFIX} Could not push proxy rows: {error}", type_="ERROR")
+
     # ==================== TAB / UI ====================
     tab = Tab(name="Token Utils", title="Token Utils", icon="key", gap=5)
     bot._token_utils_tab = tab
@@ -3455,7 +4183,7 @@ def token_utils_script():
     hero_card = new_card(gap=3)
     hero_card.create_ui_element(UI.Hero, version=SCRIPT_VERSION)
 
-    # Update notice: inline fallback for clients that cannot show the dialog.
+    # Update notice: inline fallback for clients that cannot show the card.
     update_text = hero_card.create_ui_element(UI.Text, content="-", size="sm", color="#c7cdff", visible=False)
     update_button = hero_card.create_ui_element(UI.Button, label="Dismiss", color="default", variant="bordered", full_width=True, visible=False)
     fallback_notices = {}
@@ -3491,9 +4219,36 @@ def token_utils_script():
         payload = json.dumps([title, message, PROJECT_URL, token])
         try:
             evaluate_js("""(([title, message, url, token]) => {
-                const dialog = document.createElement('dialog');
+                /* Non-modal bottom-right card (NOT a top-layer <dialog>), so it never
+                   covers or traps VC Manager's centered update popup. */
+                const CARD_ID = 'ntu-update-card';
+                const STYLE_ID = 'ntu-update-card-style';
+                const old = document.getElementById(CARD_ID);
+                if (old) {
+                    if (typeof old._ntuClose === 'function') old._ntuClose();
+                    else old.remove();
+                }
+                let style = document.getElementById(STYLE_ID);
+                if (!style) {
+                    style = document.createElement('style');
+                    style.id = STYLE_ID;
+                    (document.head || document.documentElement).append(style);
+                }
+                style.textContent = '#' + CARD_ID + '{position:fixed;bottom:16px;right:16px;left:auto;top:auto;width:min(340px,calc(100vw - 32px));box-sizing:border-box;padding:18px;border:1px solid rgba(88,101,242,.45);border-radius:16px;background:radial-gradient(120% 160% at 0% 0%,rgba(88,101,242,.22),rgba(88,101,242,0) 60%),#15151d;color:#e5e7eb;z-index:2147483000;box-shadow:0 20px 60px rgba(0,0,0,.55);font-family:inherit;opacity:0;transform:translateY(16px);transition:opacity .22s ease,transform .22s ease}'
+                    + '#' + CARD_ID + '.ntu-in{opacity:1;transform:translateY(0)}'
+                    + '@media (max-width:560px){#' + CARD_ID + '{left:0;right:0;bottom:0;width:100%;border-radius:16px 16px 0 0;border-bottom:0}}'
+                    + '@media (prefers-reduced-motion:reduce){#' + CARD_ID + '{transition:none}}';
+                const dialog = document.createElement('div');
+                dialog.id = CARD_ID;
+                dialog.setAttribute('role', 'dialog');
+                dialog.setAttribute('aria-modal', 'false');
                 dialog.setAttribute('aria-label', title);
-                dialog.style.cssText = 'position:fixed;inset:0;margin:auto;width:min(90vw,26rem);height:fit-content;box-sizing:border-box;padding:22px;border:1px solid rgba(88,101,242,.45);border-radius:16px;background:radial-gradient(120% 160% at 0% 0%,rgba(88,101,242,.22),rgba(88,101,242,0) 60%),#15151d;color:#e5e7eb;z-index:1000000;box-shadow:0 20px 60px rgba(0,0,0,.55);font-family:inherit';
+                const onKey = (event) => { if (event.key === 'Escape') close(); };
+                const close = () => {
+                    document.removeEventListener('keydown', onKey);
+                    dialog.remove();
+                };
+                dialog._ntuClose = close;
                 const tag = document.createElement('div');
                 tag.textContent = 'TOKEN UTILS';
                 tag.style.cssText = 'font-size:10px;font-weight:800;letter-spacing:.09em;color:#a5b4fc';
@@ -3508,7 +4263,7 @@ def token_utils_script():
                 const dismiss = document.createElement('button');
                 dismiss.textContent = 'Later';
                 dismiss.style.cssText = 'padding:8px 14px;border-radius:10px;border:1px solid rgba(255,255,255,.14);background:transparent;color:#e5e7eb;font-weight:700;cursor:pointer';
-                dismiss.onclick = () => dialog.remove();
+                dismiss.onclick = close;
                 const link = document.createElement('a');
                 link.textContent = 'Open repository';
                 link.href = url;
@@ -3518,8 +4273,8 @@ def token_utils_script():
                 row.append(dismiss, link);
                 dialog.append(tag, heading, body, row);
                 document.body.append(dialog);
-                if (typeof dialog.showModal === 'function') dialog.showModal();
-                else dialog.setAttribute('open', '');
+                document.addEventListener('keydown', onKey);
+                requestAnimationFrame(() => requestAnimationFrame(() => dialog.classList.add('ntu-in')));
                 window.pywebview && window.pywebview.api && window.pywebview.api.customCallback('token_utils_notice_rendered', token);
             })(""" + payload + ");")
         except Exception:
@@ -3568,14 +4323,102 @@ def token_utils_script():
         safe_create_task(check_update())
 
     # ---------- CARD 2: token management ----------
+    # Two pages behind the CardPager header's < > (same chrome as the accounts
+    # table). Native controls switch with Nighty's own `visible` flag (they stay
+    # bound and keep working); the CUI ProxyPager is toggled in JS only.
     manage_card = new_card(gap=4)
-    manage_card.create_ui_element(UI.Section, title="Token Management", subtitle="Loading...", subkey="totals")
+    manage_card.create_ui_element(UI.CardPager, pager_id=MANAGE_PAGER_ID, on_action=handle_row_action)
+    # Page 1: tokens
     add_token_button = manage_card.create_ui_element(UI.Button, label="Add Token", color="primary", variant="solid", full_width=True)
     add_multi_button = manage_card.create_ui_element(UI.Button, label="Add Multiple", color="default", variant="bordered", full_width=True)
     refresh_button = manage_card.create_ui_element(UI.Button, label="Refresh", color="default", variant="flat", full_width=True)
 
     add_token_button.onClick = open_token_input_modal
     add_multi_button.onClick = open_multi_modal
+
+    # Page 2: rotating proxies (hidden until the card is paged over)
+    initial_proxy_settings = load_proxies()
+    rotation_select = manage_card.create_ui_element(
+        UI.Select, label="Rotation",
+        items=[{"id": key, "title": label} for key, label in PROXY_ROTATION_LABELS.items()],
+        selected_items=[initial_proxy_settings["rotation"]], mode="single", full_width=True,
+        visible=False,
+    )
+    proxy_toggle = manage_card.create_ui_element(
+        UI.Toggle, label="Route accounts through proxies",
+        checked=bool(initial_proxy_settings["enabled"]), visible=False,
+    )
+    add_proxy_button = manage_card.create_ui_element(UI.Button, label="Add Proxy", color="primary", variant="solid", full_width=True, visible=False)
+    test_all_button = manage_card.create_ui_element(UI.Button, label="Test All", color="default", variant="bordered", full_width=True, visible=False)
+    manage_card.create_ui_element(UI.ProxyPager, pager_id=PROXY_PAGER_ID, card_id=MANAGE_PAGER_ID, on_action=handle_row_action)
+
+    manage_page_one = (add_token_button, add_multi_button, refresh_button)
+    manage_page_two = (rotation_select, proxy_toggle, add_proxy_button, test_all_button)
+
+    def set_manage_page(value):
+        try:
+            page = 1 if int(str(value or "0").strip()) == 1 else 0
+        except ValueError:
+            page = 0
+        manage_page["page"] = page
+        for element in manage_page_one:
+            element.visible = page == 0
+        for element in manage_page_two:
+            element.visible = page == 1
+        _ui_refresh()
+
+    def on_rotation_change(selected):
+        choice = (selected or ["off"])[0]
+        choice = choice if choice in PROXY_ROTATION_LABELS else "off"
+        if update_proxy_settings(rotation=choice):
+            tab.toast("Rotation saved", f"{PROXY_ROTATION_LABELS[choice]}. Applies on each account's next connect.", "SUCCESS")
+        else:
+            tab.toast("Not saved", "Could not save the proxy file. Try again.", "ERROR")
+        _ui_refresh()
+
+    def on_proxy_toggle(checked):
+        enabled = bool(checked)
+        if update_proxy_settings(enabled=enabled):
+            tab.toast(
+                "Proxies on" if enabled else "Proxies off",
+                "Applies on each account's next connect." if enabled else "New connections go direct.",
+                "SUCCESS",
+            )
+        else:
+            tab.toast("Not saved", "Could not save the proxy file. Try again.", "ERROR")
+        _ui_refresh()
+
+    async def on_test_all():
+        if test_all_button.loading:
+            return
+        test_all_button.loading = True
+        try:
+            items = list(load_proxies()["proxies"])
+            if not items:
+                tab.toast("No proxies", "Add a proxy first.", "INFO")
+                return
+            good = 0
+            tested = 0
+            for index, item in enumerate(items):
+                if index:
+                    await asyncio.sleep(0.3)
+                if find_proxy(load_proxies(), item["id"]) is None:
+                    continue  # removed while the run was going
+                ok, _ = await _run_proxy_test(item)
+                tested += 1
+                good += 1 if ok else 0
+            tab.toast(
+                "Proxy test finished",
+                f"{good} valid, {tested - good} invalid of {tested}.",
+                "SUCCESS" if good else "ERROR",
+            )
+        finally:
+            test_all_button.loading = False
+
+    rotation_select.onChange = on_rotation_change
+    proxy_toggle.onChange = on_proxy_toggle
+    add_proxy_button.onClick = open_add_proxy_modal
+    test_all_button.onClick = on_test_all
 
     async def refresh_all():
         """Re-sync rows from gateway state. No REST /users/@me calls: a second
@@ -3669,6 +4512,7 @@ def token_utils_script():
             token_utils_delete_account,
             token_utils_set_status,
             token_utils_notice_rendered,
+            token_utils_add_proxies,
         ):
             try:
                 callback_store.register(callback)
@@ -3678,11 +4522,13 @@ def token_utils_script():
     # ==================== BOOTSTRAP ====================
     ui_state["push_live"] = push_live_state
     ui_state["push_rows"] = update_account_rows
+    ui_state["push_proxies"] = update_proxy_rows
 
     register_callbacks()
     tab.render()
     push_live_state()
     update_account_rows()
+    update_proxy_rows()
     safe_create_task(ui_bootstrap_heal_loop())
     start_update_check()
     init_sessions()
