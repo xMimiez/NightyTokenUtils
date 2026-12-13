@@ -1,5 +1,14 @@
-# Token Utils V0.0.14 -multi-account session/presence manager for Nighty
+# Token Utils V0.0.15 -multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
+
+# --- V0.0.15 ---
+# - Page 2 polish: the page-1 buttons (Add Token / Add Multiple / Refresh) are
+#   hidden while the Token Management card is on page 2. Done in JS with a
+#   CSS display rule on their DOM nodes only; Nighty's `visible` flag is never
+#   touched, so there is no Nighty re-render.
+# - Removed the proxy list's own "1 / 1" counter and < > buttons (a second
+#   page counter that also overlapped Add Proxy / Test All). The proxy list now
+#   shows every proxy in one list.
 
 # --- V0.0.14 ---
 # - Fix: paging the Token Management card to page 2 showed "ERROR: The object
@@ -203,7 +212,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.14"
+    SCRIPT_VERSION = "0.0.15"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -1574,6 +1583,8 @@ def token_utils_script():
     .ntu-cp[data-page="1"] .ntu-cp-p0{display:none}
     .ntu-cp:not([data-page="1"]) .ntu-cp-p1{display:none}
     .ntu-acc-head.ntu-px-grid,.ntu-acc-row.ntu-px-row{grid-template-columns:minmax(180px,2.2fr) 110px minmax(150px,1fr)}
+    .ntu-acc-head.ntu-px-grid{margin-top:0}
+    [data-ntu-pghide="1"]{display:none!important;pointer-events:none!important}
     .ntu-px-str{font-family:ui-monospace,Consolas,monospace;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
     .ntu-px-ctl{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:6px 0 10px}
     .ntu-px-lbl{font-size:11px;font-weight:700;color:#94a3b8;text-transform:uppercase;letter-spacing:.04em}
@@ -1846,6 +1857,35 @@ def token_utils_script():
           var want = parts[i].getAttribute('data-ntu-cardpage') === String(s.page) ? '' : 'none';
           if(parts[i].style.display !== want) parts[i].style.display = want;
         }
+        if(root && parts.length) C.natives(root, parts[parts.length-1], s.page !== 0);
+      };
+      // Page-1 native buttons (Add Token / Add Multiple / Refresh) sit after
+      // our CUI parts in the same card. Their nodes are found from the lowest
+      // common ancestor of the CardPager root and the last paged part (that
+      // ancestor is inside the card, so the walk never leaves it): every
+      // later child of it that holds no .ntu element of ours is a native
+      // item. Hidden with a data attribute + CSS rule and inline display /
+      // pointer-events only; the nodes stay in place, so Nighty's re-diff
+      // still finds them. Nighty's `visible` flag is never touched.
+      C.natives = function(root, lastPart, hide){
+        var anc = [], n = root;
+        while(n){ anc.push(n); n = n.parentElement; }
+        var lca = lastPart, item = null;
+        while(lca && anc.indexOf(lca) < 0){ item = lca; lca = lca.parentElement; }
+        if(!lca || !item || lca === document.body || lca === document.documentElement) return;
+        for(var sib = item.nextElementSibling; sib; sib = sib.nextElementSibling){
+          if(sib.classList.contains('ntu') || sib.querySelector('.ntu')) continue;
+          var on = sib.getAttribute('data-ntu-pghide') === '1';
+          if(hide && !on){
+            sib.setAttribute('data-ntu-pghide', '1');
+            sib.style.display = 'none'; sib.style.pointerEvents = 'none';
+            sib.setAttribute('aria-hidden', 'true');
+          } else if(!hide && on){
+            sib.removeAttribute('data-ntu-pghide');
+            sib.style.display = ''; sib.style.pointerEvents = '';
+            sib.removeAttribute('aria-hidden');
+          }
+        }
       };
       C.move = function(id, dir){
         var s = C.get(id);
@@ -1868,16 +1908,13 @@ def token_utils_script():
       // ---------- proxy pager ----------
       var P = window.ntuProxies = window.ntuProxies || { states:{} };
       P.states = P.states || {};
-      P.pageSize = 8;
       P.COLORS = { valid:'#23a55a', invalid:'#f23f43', unchecked:'#8a8f98', testing:'#f0b232' };
       P.ROTATION = [['off','Off'],['round','Round-robin'],['random','Random']];
       P.update = function(pagerId, rows, ctl){
-        var prev = P.states[pagerId] || { page:0 };
+        var prev = P.states[pagerId] || {};
         prev.rows = Array.isArray(rows) ? rows : [];
         if(ctl && typeof ctl === 'object') prev.ctl = ctl;
-        var totalPages = Math.max(1, Math.ceil(prev.rows.length / P.pageSize));
-        prev.page = Math.min(Math.max(0, prev.page||0), totalPages-1);
-        prev.sig = JSON.stringify(prev.rows) + '|' + prev.page;
+        prev.sig = JSON.stringify(prev.rows);
         prev.ctlSig = JSON.stringify(prev.ctl || {});
         P.states[pagerId] = prev;
         P.renderCtl(pagerId, true);
@@ -1942,30 +1979,17 @@ def token_utils_script():
         box.appendChild(lbl); box.appendChild(rot); box.appendChild(sw);
         box.appendChild(sp); box.appendChild(addBtn); box.appendChild(testBtn);
       };
-      P.move = function(pagerId, dir){
-        var s = P.states[pagerId]; if(!s) return;
-        var totalPages = Math.max(1, Math.ceil((s.rows||[]).length / P.pageSize));
-        s.page = Math.min(Math.max(0, (s.page||0)+dir), totalPages-1);
-        s.sig = JSON.stringify(s.rows) + '|' + s.page;
-        P.render(pagerId);
-      };
+      // All proxies in one list (no inner pager: the card header already
+      // carries the page counter).
       P.render = function(pagerId){
         var root = document.getElementById(pagerId); if(!root) return;
         P.renderCtl(pagerId, false);
-        var state = P.states[pagerId] || { rows:[], page:0 };
+        var state = P.states[pagerId] || { rows:[] };
         var rows = Array.isArray(state.rows) ? state.rows : [];
-        var totalPages = Math.max(1, Math.ceil(rows.length / P.pageSize));
-        state.page = Math.min(Math.max(0, state.page||0), totalPages-1);
         root.dataset.ntuSig = state.sig || '';
 
-        var counter = root.querySelector('[data-ntu-counter]');
-        var prev = root.querySelector('[data-ntu-prev]');
-        var next = root.querySelector('[data-ntu-next]');
         var body = root.querySelector('[data-ntu-rows]');
-        if(!counter || !prev || !next || !body) return;
-        counter.textContent = (state.page+1) + ' / ' + totalPages;
-        prev.disabled = state.page === 0;
-        next.disabled = state.page >= totalPages-1;
+        if(!body) return;
         clearEl(body);
 
         if(rows.length === 0){
@@ -1976,7 +2000,7 @@ def token_utils_script():
           return;
         }
 
-        rows.slice(state.page*P.pageSize, (state.page+1)*P.pageSize).forEach(function(item){
+        rows.forEach(function(item){
           var row = document.createElement('div');
           row.className = 'ntu-acc-row ntu-px-row';
 
@@ -2473,9 +2497,11 @@ def token_utils_script():
 
     @cui_new(type="element")
     class ProxyPager:
-        """Proxy list for page 2 of the Token Management card. Same pager chrome
-        and CSS as AccountsPager; rows rendered by window.ntuProxies. Hidden in
-        JS (never via Nighty's visible flag) unless the card is on page 2.
+        """Proxy list for page 2 of the Token Management card. Same table CSS
+        as AccountsPager but no pager chrome of its own (all proxies in one
+        list; the CardPager header holds the page counter); rows rendered by
+        window.ntuProxies. Hidden in JS (never via Nighty's visible flag)
+        unless the card is on page 2.
         The page-2 controls (Rotation select, Route switch, Add Proxy, Test
         All) are HTML in [data-ntu-px-ctl], wired through the hidden action
         button like the row Test / Remove buttons."""
@@ -2485,11 +2511,6 @@ def token_utils_script():
             self.funcs = [on_action]
             self.html = """
                 <div id="${data.pager_id}" class="ntu ntu-acc" data-ntu-cardpage-of="${data.card_id}" data-ntu-cardpage="1" style="display:none;">
-                    <div class="ntu-acc-top">
-                        <span class="ntu-acc-counter" data-ntu-counter>1 / 1</span>
-                        <button type="button" class="ntu-acc-nav" data-ntu-prev onclick="window.ntuProxies.move('${data.pager_id}', -1)">&lsaquo;</button>
-                        <button type="button" class="ntu-acc-nav" data-ntu-next onclick="window.ntuProxies.move('${data.pager_id}', 1)">&rsaquo;</button>
-                    </div>
                     <button type="button" data-ntu-action-proxy onclick="${on_action}" style="display:none;"></button>
                     <div class="ntu-px-ctl" data-ntu-px-ctl></div>
                     <div class="ntu-acc-head ntu-px-grid">
@@ -4501,13 +4522,14 @@ def token_utils_script():
     # the NTU:: placeholders our CUI layer replaced ("The object can not be
     # found here."). Page 2 is entirely the CUI ProxyPager (its Rotation /
     # Route / Add Proxy / Test All controls are HTML inside it) and is shown /
-    # hidden in JS only. The ProxyPager sits above the page-1 native buttons,
-    # which stay always visible (below the proxy manager on page 2).
+    # hidden in JS only. The ProxyPager sits above the page-1 native buttons;
+    # on page 2 those are hidden by window.ntuCardPager.natives (a CSS display
+    # rule on their DOM nodes; their Nighty `visible` flag never changes).
     manage_card = new_card(gap=4)
     manage_card.create_ui_element(UI.CardPager, pager_id=MANAGE_PAGER_ID, on_action=handle_row_action)
     # Page 2: rotating proxies (CUI only, display toggled in JS)
     manage_card.create_ui_element(UI.ProxyPager, pager_id=PROXY_PAGER_ID, card_id=MANAGE_PAGER_ID, on_action=handle_row_action)
-    # Page 1: tokens (native, always visible)
+    # Page 1: tokens (native; hidden in JS while the card is on page 2)
     add_token_button = manage_card.create_ui_element(UI.Button, label="Add Token", color="primary", variant="solid", full_width=True)
     add_multi_button = manage_card.create_ui_element(UI.Button, label="Add Multiple", color="default", variant="bordered", full_width=True)
     refresh_button = manage_card.create_ui_element(UI.Button, label="Refresh", color="default", variant="flat", full_width=True)
