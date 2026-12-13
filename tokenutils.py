@@ -1,5 +1,11 @@
-# Token Utils V0.0.17 -multi-account session/presence manager for Nighty
+# Token Utils V0.0.18 -multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
+
+# --- V0.0.18 ---
+# - Custom status now sent BOTH ways, like the real Discord client: the settings
+#   PATCH persists it AND the type-4 activity rides in live gateway presence
+#   (IDENTIFY/op3) so other users actually see it rendered. Previously only the
+#   PATCH was sent, so the status stored but never showed live to anyone.
 
 # --- V0.0.17 ---
 # - Fix: healthy tokens marked invalid when connecting through a proxy.
@@ -246,7 +252,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.17"
+    SCRIPT_VERSION = "0.0.18"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
 
@@ -567,6 +573,24 @@ def token_utils_script():
         if emoji is not None:
             icon = f":{emoji['name']}:" if emoji.get("id") else emoji["name"]
         return " ".join(part for part in (icon, text) if part)
+
+    def custom_status_activities(text, emoji):
+        """Custom status as a live gateway presence activity (type 4), the way
+        the real Discord client sends it in IDENTIFY and op 3 alongside the
+        settings PATCH. Other users see this live activity rendered in real
+        time while the account is online; the PATCH is what persists it in
+        member lists and offline. Text rides in "state"; a custom emoji keeps
+        its id/animated. Returns [] when there is neither text nor emoji."""
+        text = str(text or "").strip()[:CUSTOM_STATUS_MAX]
+        emoji = clean_status_emoji(emoji)
+        if not text and emoji is None:
+            return []
+        activity = {"type": 4, "name": "Custom Status"}
+        if text:
+            activity["state"] = text
+        if emoji is not None:
+            activity["emoji"] = emoji
+        return [activity]
 
     def build_identify_properties(platform="desktop", device_vendor_id=None):
         """Properties sent in IDENTIFY (op 2) for the chosen real client profile.
@@ -3120,10 +3144,11 @@ def token_utils_script():
             return {
                 "status": status_value,
                 "since": int(time.time() * 1000) if status_value == "idle" else 0,
-                # Custom status is applied via the REST settings API
-                # (apply_custom_status_rest), not presence activities, so it no
-                # longer rides in IDENTIFY/RESUME/status presence.
-                "activities": [],
+                # Custom status is sent BOTH ways, like the real Discord client:
+                # the REST settings PATCH (apply_custom_status_rest) persists it,
+                # and the type-4 activity rides live in IDENTIFY/RESUME/op3 so
+                # other users actually see it rendered while the account is online.
+                "activities": custom_status_activities(self.custom_status_text, self.custom_status_emoji),
                 "afk": status_value == "idle",
             }
 
@@ -4191,6 +4216,10 @@ def token_utils_script():
             _popup_error(popup_id, f"Discord did not apply the status{where}: {detail}", add_label="Save")
             tab.toast("Not applied", detail, "ERROR")
             return
+        # Also push the live gateway presence (op3) so the type-4 activity updates
+        # immediately for other users; in-memory fields were set just above.
+        if session is not None:
+            await session.send_presence()
         _close_popup(popup_id)
         _ui_refresh()
         if clearing:
@@ -4244,6 +4273,10 @@ def token_utils_script():
             name = str(record.get("display_name") or record.get("name") or "Account")
             if ok:
                 succeeded += 1
+                # Live op3 push so the type-4 activity updates immediately; the
+                # session's in-memory fields were set just above.
+                if session is not None:
+                    await session.send_presence()
             else:
                 where = f" (HTTP {status_code})" if status_code else ""
                 failures.append(name)
