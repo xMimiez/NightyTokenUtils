@@ -1,5 +1,25 @@
-# Token Utils V0.0.18 -multi-account session/presence manager for Nighty
+# Token Utils V0.0.19 -multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
+
+# --- V0.0.19 ---
+# - Live Discord identity (ported from VC Manager): reads Nighty's own
+#   bot.http user_agent / super_properties (browser_user_agent,
+#   client_build_number) / curl_cffi impersonate target at runtime and keeps
+#   the desktop profile (UA when Nighty runs an Electron UA, build number) and
+#   web's build number current. Static profiles stay the fallback.
+# - curl_cffi REST: direct REST calls (token verify, custom-status PATCH) go
+#   through a curl_cffi AsyncSession impersonating Chrome (live target, then
+#   chrome / chrome136 / chrome131 / chrome124), one persistent session per
+#   account (own cookie jar). aiohttp fallback when curl_cffi is unavailable
+#   or errors. Proxied calls and the gateway websocket are unchanged.
+# - API v9 for REST and the gateway (?v=9&encoding=json). IDENTIFY sends
+#   capabilities 30717, client_state.guild_versions and a persistent
+#   per-account client_launch_id; desktop/web gateway handshakes send
+#   Origin: https://discord.com.
+# - New platform: VR (Discord VR on Quest, RN Android build 278014).
+# - 1-click updater: the update card has "Update Now" - downloads the script,
+#   checks its markers, newer version and syntax, backs the current file up
+#   to json/tokenutils_v<ver>.py.bak and atomically replaces it.
 
 # --- V0.0.18 ---
 # - Custom status now sent BOTH ways, like the real Discord client: the settings
@@ -252,9 +272,13 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.18"
+    SCRIPT_VERSION = "0.0.19"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
+    # V0.0.19: API v9 (the version the real Discord clients use) for REST and
+    # the gateway (?v=9&encoding=json).
+    DISCORD_API_BASE = "https://discord.com/api/v9"
+    GATEWAY_QUERY = "?v=9&encoding=json"
 
     LOG_PREFIX = "[Token Utils]"
 
@@ -349,6 +373,13 @@ def token_utils_script():
             previous_http = getattr(previous_session, "http_session", None)
             if previous_http and not previous_http.closed:
                 await previous_http.close()
+            previous_tls = getattr(previous_session, "tls_rest_session", None)
+            if previous_tls is not None:
+                previous_session.tls_rest_session = None
+                try:
+                    await previous_tls.close()
+                except Exception:
+                    pass
         except Exception as error:
             print(f"{LOG_PREFIX} Could not retire an old session: {error}", type_="ERROR")
 
@@ -431,20 +462,309 @@ def token_utils_script():
                 "client_event_source": None,
             },
         },
+        # V0.0.19: Discord VR (Meta Quest), ported from VC Manager. Same RN
+        # Android app build as the Quest client ships; device_vendor_id is
+        # replaced per account (persisted on the record, like mobile).
+        "vr": {
+            "user_agent": "Discord-Android/278014;RNA",
+            "properties": {
+                "os": "Android",
+                "browser": "Discord VR",
+                "device": "Quest",
+                "system_locale": "en-US",
+                "has_client_mods": False,
+                "client_version": "278.14 - rn",
+                "release_channel": "googleRelease",
+                "device_vendor_id": str(uuid.uuid4()),
+                "os_version": "14",
+                "os_sdk_version": "34",
+                "client_build_number": 278014,
+                "client_event_source": None,
+            },
+        },
     }
 
-    VALID_PLATFORMS = ("desktop", "web", "mobile")
-    PLATFORM_LABELS = {"desktop": "Desktop", "web": "Web", "mobile": "Mobile"}
+    VALID_PLATFORMS = ("desktop", "web", "mobile", "vr")
+    PLATFORM_LABELS = {"desktop": "Desktop", "web": "Web", "mobile": "Mobile", "vr": "VR"}
+    # Platforms that run the RN Android app: per-account device_vendor_id, no
+    # browser Origin header on the gateway handshake.
+    ANDROID_PLATFORMS = ("mobile", "vr")
 
     def normalize_platform(value):
         key = str(value or "desktop").strip().lower()
         return key if key in VALID_PLATFORMS else "desktop"
 
+    # ==================== LIVE DISCORD IDENTITY ====================
+    # V0.0.19 (ported from VC Manager's _resolve_live_discord_identity): read
+    # the identity Nighty's own Discord client presents at runtime - bot.http's
+    # user_agent, its super_properties (browser_user_agent, client_build_number)
+    # and the curl_cffi impersonate target of its HTTP session - so the
+    # desktop profile tracks the real, current client instead of a frozen
+    # build. Cached per script load once live values were read; while bot.http
+    # is not available yet nothing is cached and the static CLIENT_PROFILES
+    # stay the fallback.
+    def _resolve_live_discord_identity():
+        cached = runtime_state.get("live_discord_identity")
+        if isinstance(cached, dict):
+            return cached
+        raw_ua = ""
+        build_num = None
+        tls_target = "chrome"
+        try:
+            http_obj = getattr(bot, "http", None)
+            if http_obj is not None:
+                cand_ua = str(getattr(http_obj, "user_agent", "") or "").strip()
+                if cand_ua and "Chrome/" in cand_ua:
+                    raw_ua = cand_ua
+                super_props = getattr(http_obj, "super_properties", None)
+                if isinstance(super_props, dict):
+                    if super_props.get("browser_user_agent") and not raw_ua:
+                        sp_ua = str(super_props["browser_user_agent"]).strip()
+                        if "Chrome/" in sp_ua:
+                            raw_ua = sp_ua
+                    bn = super_props.get("client_build_number")
+                    if isinstance(bn, int) and bn > 100000:
+                        build_num = bn
+                for attr in ("impersonate", "_impersonate", "tls_fingerprint", "_tls_target"):
+                    val = getattr(http_obj, attr, None)
+                    if isinstance(val, str) and val.strip():
+                        tls_target = val.strip()
+                        break
+                http_sess = getattr(http_obj, "_HTTPClient__session", None) or getattr(http_obj, "_session", None)
+                if http_sess is not None and tls_target == "chrome":
+                    s_imp = getattr(http_sess, "impersonate", None)
+                    if isinstance(s_imp, str) and s_imp.strip():
+                        tls_target = s_imp.strip()
+        except Exception:
+            pass
+        chrome_major = ""
+        chrome_full = ""
+        if raw_ua:
+            m_ver = re.search(r"Chrome/(\d+)(\.[\d.]+)?", raw_ua)
+            if m_ver:
+                chrome_major = m_ver.group(1)
+                chrome_full = f"{chrome_major}{m_ver.group(2) or '.0.0.0'}"
+                if tls_target == "chrome":
+                    tls_target = f"chrome{chrome_major}"
+        electron = bool(raw_ua and "Electron/" in raw_ua)
+        m_el = re.search(r"Electron/([\d.]+)", raw_ua) if electron else None
+        m_dc = re.search(r"discord/([\d.]+)", raw_ua, re.IGNORECASE) if electron else None
+        identity = {
+            "user_agent": raw_ua,
+            "chrome_major": chrome_major,
+            "chrome_full": chrome_full,
+            "electron": electron,
+            "electron_version": m_el.group(1) if m_el else "",
+            "discord_version": m_dc.group(1) if m_dc else "",
+            "client_build_number": build_num,
+            "tls_target": tls_target,
+            "live": bool(raw_ua or build_num),
+        }
+        if identity["live"]:
+            runtime_state["live_discord_identity"] = identity
+        return identity
+
     def get_client_profile(platform="desktop"):
-        return CLIENT_PROFILES.get(normalize_platform(platform), CLIENT_PROFILES["desktop"])
+        """The platform's client profile. Desktop (and web's build number) are
+        refreshed from Nighty's live identity when bot.http is available:
+        - desktop: live client_build_number; when Nighty itself runs an
+          Electron desktop UA, that exact UA (and its discord/Electron
+          versions) replace the static ones.
+        - web: live client_build_number only (keeps its own Chrome UA).
+        - mobile/vr: static (their own Android UA / build)."""
+        plat_key = normalize_platform(platform)
+        base = CLIENT_PROFILES.get(plat_key, CLIENT_PROFILES["desktop"])
+        if plat_key not in ("desktop", "web"):
+            return base
+        ident = _resolve_live_discord_identity()
+        build_num = ident.get("client_build_number")
+        live_desktop_ua = plat_key == "desktop" and ident.get("electron")
+        if not build_num and not live_desktop_ua:
+            return base
+        props = dict(base["properties"])
+        profile = {"user_agent": base["user_agent"], "properties": props}
+        if build_num:
+            props["client_build_number"] = build_num
+        if live_desktop_ua:
+            profile["user_agent"] = ident["user_agent"]
+            props["browser_user_agent"] = ident["user_agent"]
+            if ident.get("electron_version"):
+                props["browser_version"] = ident["electron_version"]
+            if ident.get("discord_version"):
+                props["client_version"] = ident["discord_version"]
+        return profile
 
     # Legacy alias: a handful of call sites still reference the desktop UA directly.
     DESKTOP_USER_AGENT = CLIENT_PROFILES["desktop"]["user_agent"]
+
+    # ==================== CURL_CFFI REST SESSIONS ====================
+    # V0.0.19 (ported from VC Manager's _get_curl_cffi_async_session_cls /
+    # _new_tls_rest_session / _tls_rest_call): DIRECT REST calls (token verify,
+    # custom-status PATCH) go through a curl_cffi AsyncSession that
+    # impersonates a real Chrome TLS/HTTP2 fingerprint (target from the live
+    # identity, fallback "chrome"). Each AccountSession keeps its own
+    # persistent session (self.tls_rest_session) so its cookie jar persists
+    # per account. Proxied calls keep the aiohttp + ssl-context path, and the
+    # gateway websocket keeps the TLS_PROFILES system. When curl_cffi is
+    # missing or a curl request errors, the call falls back to aiohttp.
+    TLS_TARGET_FALLBACKS = ("chrome", "chrome136", "chrome131", "chrome124")
+
+    def _get_curl_cffi_async_session_cls():
+        if "curl_cffi_cls" in runtime_state:
+            return runtime_state["curl_cffi_cls"]
+        cls = None
+        supported = None
+        try:
+            from curl_cffi.requests import AsyncSession as _CurlAsyncSession
+            cls = _CurlAsyncSession
+            try:
+                from curl_cffi.requests import BrowserType as _CurlBrowserType
+                supported = {str(item.value) for item in _CurlBrowserType}
+            except Exception:
+                supported = None
+        except Exception:
+            cls = None
+        runtime_state["curl_cffi_cls"] = cls
+        runtime_state["curl_cffi_targets"] = supported
+        return cls
+
+    def _tls_target_candidates():
+        """preferred -> chrome -> chrome136 -> chrome131 -> chrome124, minus
+        targets this curl_cffi build does not know or that already failed.
+        AsyncSession(impersonate=...) never validates the target itself (the
+        error only comes on the first request), so it is checked here."""
+        _get_curl_cffi_async_session_cls()
+        supported = runtime_state.get("curl_cffi_targets")
+        bad = runtime_state.setdefault("bad_tls_targets", set())
+        ident = _resolve_live_discord_identity()
+        preferred = runtime_state.get("working_tls_target") or ident.get("tls_target") or "chrome"
+        out = []
+        for cand in (preferred,) + TLS_TARGET_FALLBACKS:
+            if not cand or cand in out or cand in bad:
+                continue
+            if cand != "chrome" and supported is not None and cand not in supported:
+                continue
+            out.append(cand)
+        return out
+
+    def _new_tls_rest_session():
+        """(curl_cffi AsyncSession, impersonate target), or (None, None) when
+        curl_cffi is unavailable."""
+        cls = _get_curl_cffi_async_session_cls()
+        if cls is None:
+            return None, None
+        for cand in _tls_target_candidates():
+            try:
+                sess = cls(impersonate=cand)
+                runtime_state["working_tls_target"] = cand
+                return sess, cand
+            except Exception:
+                runtime_state.setdefault("bad_tls_targets", set()).add(cand)
+                continue
+        return None, None
+
+    async def _close_tls_rest_session(sess):
+        if sess is None:
+            return
+        try:
+            await sess.close()
+        except Exception:
+            pass
+
+    def _curl_request_headers(headers):
+        """Per-request header tweaks for curl_cffi. Chrome impersonation adds
+        its own sec-ch-ua for the impersonated Chrome; for Chrome-based UAs
+        those are pinned to the UA's own Chrome major so they never
+        contradict the User-Agent. The Android app (mobile/VR) sends no
+        browser headers, so curl's browser defaults are switched off there.
+        Returns (headers, default_headers)."""
+        out = dict(headers or {})
+        ua = str(out.get("User-Agent") or "")
+        m_ver = re.search(r"Chrome/(\d+)", ua)
+        if not m_ver:
+            return out, False
+        major = m_ver.group(1)
+        if "Electron/" in ua:
+            out.setdefault("Sec-CH-UA", f'"Not?A_Brand";v="99", "Chromium";v="{major}"')
+        else:
+            out.setdefault("Sec-CH-UA", f'"Chromium";v="{major}", "Not(A:Brand";v="24", "Google Chrome";v="{major}"')
+        out.setdefault("Sec-CH-UA-Mobile", "?0")
+        out.setdefault("Sec-CH-UA-Platform", '"Windows"')
+        return out, True
+
+    async def _aiohttp_rest_call(method, url, headers, timeout_s=12, body=None, ssl_ctx=None, proxy_url=None):
+        """The pre-V0.0.19 path: aiohttp with the account's TLS ssl context."""
+        timeout = aiohttp.ClientTimeout(total=timeout_s)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.request(
+                str(method or "GET").upper(),
+                url,
+                headers=headers,
+                data=body,
+                allow_redirects=False,
+                ssl=ssl_ctx,
+                proxy=proxy_url,
+            ) as response:
+                try:
+                    payload = await response.json(content_type=None) if response.status != 204 else None
+                except Exception:
+                    payload = None
+                return int(response.status), payload
+
+    async def _tls_rest_call(method, url, headers, timeout_s=12, body=None, tls_session=None, tls_target=None, ssl_ctx=None):
+        """DIRECT REST call: curl_cffi with Chrome TLS impersonation when
+        available (tls_session = the account's persistent session; a
+        short-lived one is created and closed otherwise), aiohttp fallback
+        when curl_cffi is unavailable or the curl request errors. An
+        unsupported impersonate target is marked bad and the next candidate
+        is tried once. Returns (http_status, payload)."""
+        method_l = str(method or "get").lower()
+        cls = _get_curl_cffi_async_session_cls()
+        if cls is not None:
+            req_headers, default_headers = _curl_request_headers(headers)
+            req_kwargs = {
+                "headers": req_headers,
+                "timeout": timeout_s,
+                "allow_redirects": False,
+                "default_headers": default_headers,
+            }
+            if body is not None:
+                req_kwargs["data"] = body
+            session, target = tls_session, tls_target
+            for _ in range(2):
+                temp = None
+                if session is None:
+                    temp, target = _new_tls_rest_session()
+                    session = temp
+                if session is None:
+                    break
+                try:
+                    resp = await getattr(session, method_l)(url, **req_kwargs)
+                    status = int(getattr(resp, "status_code", 0) or 0)
+                    try:
+                        payload = resp.json() if status != 204 else None
+                    except Exception:
+                        payload = None
+                    return status, payload
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    detail = f"{type(error).__name__} {error}".lower()
+                    if "impersonat" in detail:
+                        if target:
+                            runtime_state.setdefault("bad_tls_targets", set()).add(target)
+                        if runtime_state.get("working_tls_target") == target:
+                            runtime_state.pop("working_tls_target", None)
+                        session = None
+                        continue
+                    print(
+                        f"{LOG_PREFIX} curl_cffi request failed ({type(error).__name__}); using aiohttp.",
+                        type_="ERROR",
+                    )
+                    break
+                finally:
+                    await _close_tls_rest_session(temp)
+        return await _aiohttp_rest_call(method, url, headers, timeout_s=timeout_s, body=body, ssl_ctx=ssl_ctx)
 
     # ==================== TLS FINGERPRINT PROFILES ====================
     # Per-account TLS fingerprint. aiohttp accepts a custom ssl.SSLContext per
@@ -592,23 +912,29 @@ def token_utils_script():
             activity["emoji"] = emoji
         return [activity]
 
-    def build_identify_properties(platform="desktop", device_vendor_id=None):
+    def build_identify_properties(platform="desktop", device_vendor_id=None, client_launch_id=None):
         """Properties sent in IDENTIFY (op 2) for the chosen real client profile.
-        Mobile carries a persistent per-account device_vendor_id (VC Manager)."""
+        Mobile/VR carry a persistent per-account device_vendor_id (VC Manager).
+        V0.0.19: client_launch_id (per-account uuid4) rides in the properties
+        when given, like the real client."""
         plat_key = normalize_platform(platform)
         props = dict(get_client_profile(plat_key)["properties"])
-        if plat_key == "mobile" and device_vendor_id:
+        if plat_key in ANDROID_PLATFORMS and device_vendor_id:
             props["device_vendor_id"] = str(device_vendor_id)
+        if client_launch_id:
+            props["client_launch_id"] = str(client_launch_id)
         return props
 
-    def build_discord_rest_headers(token_value, platform="desktop", json_body=False, device_vendor_id=None):
+    def build_discord_rest_headers(token_value, platform="desktop", json_body=False, device_vendor_id=None, client_launch_id=None):
         """REST headers with X-Super-Properties, copied from VC Manager. The
-        X-Super-Properties / User-Agent follow the account's platform profile."""
+        X-Super-Properties / User-Agent follow the account's platform profile.
+        V0.0.19: the desktop UA / client_build_number come from Nighty's live
+        identity when available (get_client_profile)."""
         plat_key = normalize_platform(platform)
         profile = get_client_profile(plat_key)
         super_props = base64.b64encode(
             json.dumps(
-                build_identify_properties(plat_key, device_vendor_id),
+                build_identify_properties(plat_key, device_vendor_id, client_launch_id),
                 separators=(",", ":"),
             ).encode("utf-8")
         ).decode("ascii")
@@ -630,6 +956,9 @@ def token_utils_script():
         device_vendor_id=None,
         tls_profile="default",
         proxy_id=None,
+        client_launch_id=None,
+        tls_session=None,
+        tls_target=None,
     ):
         """Apply (or clear) a custom status the way the real Discord client does:
         PATCH /users/@me/settings with {"custom_status": {...}}. Verified live to
@@ -639,8 +968,10 @@ def token_utils_script():
         the raw emoji_name (Discord gates those behind Nitro and drops the emoji
         fields for non-Nitro accounts while keeping the text). An empty text with
         no emoji clears the status (custom_status: null). Does not need the
-        gateway. Uses its own 12s ClientSession with the account's platform/TLS
-        fingerprint and closes it. Returns (ok, http_status, error_message)."""
+        gateway. 12s timeout. V0.0.19: a DIRECT call goes through curl_cffi
+        (the account's persistent tls_session when given); through a proxy it
+        keeps its own aiohttp ClientSession with the account's TLS ssl
+        context. Returns (ok, http_status, error_message)."""
         text = str(text or "").strip()[:CUSTOM_STATUS_MAX]
         emoji = clean_status_emoji(emoji_payload)
         if not text and emoji is None:
@@ -651,16 +982,28 @@ def token_utils_script():
                 custom_status["emoji_name"] = emoji["name"]
                 custom_status["emoji_id"] = emoji["id"] if emoji.get("id") else None
         headers = build_discord_rest_headers(
-            token_value, platform=platform, json_body=True, device_vendor_id=device_vendor_id
+            token_value, platform=platform, json_body=True,
+            device_vendor_id=device_vendor_id, client_launch_id=client_launch_id,
         )
         tls_ctx = build_tls_context(tls_profile)
         timeout = aiohttp.ClientTimeout(total=12)
         body = json.dumps({"custom_status": custom_status})
+        settings_url = f"{DISCORD_API_BASE}/users/@me/settings"
 
         async def attempt(proxy_url):
+            if not proxy_url:
+                # V0.0.19: direct -> curl_cffi Chrome TLS (aiohttp fallback).
+                status, payload = await _tls_rest_call(
+                    "PATCH", settings_url, headers, timeout_s=12, body=body,
+                    tls_session=tls_session, tls_target=tls_target, ssl_ctx=tls_ctx,
+                )
+                if status == 200:
+                    return True, status, ""
+                message = str(payload.get("message") or "") if isinstance(payload, dict) else ""
+                return False, status, message or f"Discord returned HTTP {status}."
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.patch(
-                    "https://discord.com/api/v10/users/@me/settings",
+                    settings_url,
                     headers=headers,
                     data=body,
                     allow_redirects=False,
@@ -686,23 +1029,60 @@ def token_utils_script():
         except Exception as error:
             return False, 0, str(error)
 
-    async def verify_token(token_value, platform="desktop", device_vendor_id=None, tls_profile="default", proxy_id=None, direct=False):
+    async def verify_token(
+        token_value,
+        platform="desktop",
+        device_vendor_id=None,
+        tls_profile="default",
+        proxy_id=None,
+        direct=False,
+        client_launch_id=None,
+        tls_session=None,
+        tls_target=None,
+    ):
         """Verify a token via REST GET /users/@me before saving or opening the
         gateway, exactly like VC Manager (verify_discord_token). Returns
-        (ok, payload, error_message). Uses its own short-lived ClientSession with
-        a 12s total timeout and closes it; never the gateway http_session. The
-        REST request uses the account's platform headers and TLS profile so the
-        REST fingerprint matches the gateway (add-flow default: desktop/default)."""
+        (ok, payload, error_message). 12s timeout; never the gateway
+        http_session. The REST request uses the account's platform headers.
+        V0.0.19: a DIRECT call goes through curl_cffi with Chrome TLS
+        impersonation (the account's persistent tls_session when given, a
+        short-lived one otherwise; aiohttp fallback). Through a proxy it keeps
+        its own aiohttp ClientSession with the account's TLS profile."""
         headers = build_discord_rest_headers(
-            token_value, platform=platform, device_vendor_id=device_vendor_id
+            token_value, platform=platform, device_vendor_id=device_vendor_id,
+            client_launch_id=client_launch_id,
         )
         tls_ctx = build_tls_context(tls_profile)
         timeout = aiohttp.ClientTimeout(total=12)
+        me_url = f"{DISCORD_API_BASE}/users/@me"
+
+        def interpret(status, payload):
+            if status == 200 and isinstance(payload, dict) and payload.get("id"):
+                if payload.get("bot"):
+                    return False, None, "Bot tokens are not supported. Paste a Discord user account token."
+                return True, payload, ""
+            if status == 401:
+                return False, None, (
+                    "Discord rejected this token. Check that you copied the full user "
+                    "token with no extra characters."
+                )
+            if status == 403:
+                return False, None, "Discord refused to verify this account (HTTP 403)."
+            if status == 429:
+                return False, None, "Discord rate-limited token verification. Wait a minute and try again."
+            return False, None, f"Discord could not verify this account (HTTP {status})."
 
         async def attempt(proxy_url):
+            if not proxy_url:
+                # V0.0.19: direct -> curl_cffi Chrome TLS (aiohttp fallback).
+                status, payload = await _tls_rest_call(
+                    "GET", me_url, headers, timeout_s=12,
+                    tls_session=tls_session, tls_target=tls_target, ssl_ctx=tls_ctx,
+                )
+                return interpret(status, payload)
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.get(
-                    "https://discord.com/api/v10/users/@me",
+                    me_url,
                     headers=headers,
                     allow_redirects=False,
                     ssl=tls_ctx,
@@ -712,20 +1092,7 @@ def token_utils_script():
                         payload = await response.json(content_type=None)
                     except Exception:
                         payload = None
-                    if response.status == 200 and isinstance(payload, dict) and payload.get("id"):
-                        if payload.get("bot"):
-                            return False, None, "Bot tokens are not supported. Paste a Discord user account token."
-                        return True, payload, ""
-                    if response.status == 401:
-                        return False, None, (
-                            "Discord rejected this token. Check that you copied the full user "
-                            "token with no extra characters."
-                        )
-                    if response.status == 403:
-                        return False, None, "Discord refused to verify this account (HTTP 403)."
-                    if response.status == 429:
-                        return False, None, "Discord rate-limited token verification. Wait a minute and try again."
-                    return False, None, f"Discord could not verify this account (HTTP {response.status})."
+                    return interpret(response.status, payload)
 
         try:
             if direct:
@@ -864,7 +1231,7 @@ def token_utils_script():
     # credentials) are never written to the log; only a masked form is shown.
     PROXIES_PATH = TOKENS_PATH.with_name("tokenutils_proxies.json")
     PROXY_ROTATION_LABELS = {"off": "Off", "round": "Round-robin", "random": "Random"}
-    PROXY_TEST_URL = "https://discord.com/api/v10/gateway"
+    PROXY_TEST_URL = f"{DISCORD_API_BASE}/gateway"
     # Round-robin counter (one per script load) + rows currently being tested.
     proxy_runtime = {"rr": 0, "testing": set(), "test_all": False}
 
@@ -1076,7 +1443,7 @@ def token_utils_script():
             return await attempt(next_url)
 
     async def test_proxy(proxy_url):
-        """GET /api/v10/gateway (no auth) THROUGH the proxy. 200 = the proxy
+        """GET /api/v9/gateway (no auth) THROUGH the proxy. 200 = the proxy
         works and reaches Discord. 8s total. Returns (ok, detail)."""
         timeout = aiohttp.ClientTimeout(total=8)
         try:
@@ -1149,6 +1516,7 @@ def token_utils_script():
             "status": "online",
             "platform": "desktop",
             "device_vendor_id": "",
+            "client_launch_id": "",
             "tls_profile": "default",
             "user_id": user_id,
             "username": username or "Account",
@@ -1858,7 +2226,7 @@ def token_utils_script():
           var platformSel = A.mkSelect(A.PLATFORM, item.platform || 'desktop', function(){
             A.rowAction(pagerId, item.id, 'platform', this.value);
           });
-          platformSel.title = 'Client platform (desktop / web / mobile)';
+          platformSel.title = 'Client platform (desktop / web / mobile / VR)';
           var tlsSel = A.mkSelect(A.TLS, item.tls_profile || 'default', function(){
             A.rowAction(pagerId, item.id, 'tls', this.value);
           });
@@ -3006,10 +3374,16 @@ def token_utils_script():
             self.status = str(record.get("status") or "online")
             if self.status not in STATUS_LABELS:
                 self.status = "online"
-            # Real-client platform (desktop/web/mobile) and per-account TLS
+            # Real-client platform (desktop/web/mobile/vr) and per-account TLS
             # fingerprint profile. Old records without these default safely.
             self.platform = normalize_platform(record.get("platform"))
             self.device_vendor_id = str(record.get("device_vendor_id") or "")
+            # V0.0.19: per-account client_launch_id (IDENTIFY/super-properties)
+            # and the persistent curl_cffi REST session (own cookie jar),
+            # both created lazily on first need.
+            self.client_launch_id = str(record.get("client_launch_id") or "")
+            self.tls_rest_session = None
+            self.tls_rest_target = None
             self.tls_profile = normalize_tls_profile(record.get("tls_profile"))
             self.user_id = str(record.get("user_id") or "") or None
             self.username = str(record.get("username") or "")
@@ -3263,6 +3637,7 @@ def token_utils_script():
             V0.0.17: always DIRECT (never through a proxy), so a bad or flagged
             proxy can never frame a healthy token as dead."""
             try:
+                tls_sess, tls_target = self.get_tls_rest_session()
                 ok, _payload, error_message = await verify_token(
                     self.token,
                     platform=self.platform,
@@ -3270,6 +3645,9 @@ def token_utils_script():
                     tls_profile=self.tls_profile,
                     proxy_id=None,
                     direct=True,
+                    client_launch_id=self._ensure_client_launch_id(),
+                    tls_session=tls_sess,
+                    tls_target=tls_target,
                 )
             except Exception as error:
                 print(f"{LOG_PREFIX} {self.name}: token re-check failed: {error}", type_="ERROR")
@@ -3319,7 +3697,7 @@ def token_utils_script():
             self._set_conn("Ready")
 
         def _ensure_device_vendor_id(self):
-            """Mobile needs a stable device_vendor_id; generate and persist one
+            """Mobile/VR need a stable device_vendor_id; generate and persist one
             on first need (VC Manager keeps it per-account for the life of the
             token)."""
             if not self.device_vendor_id:
@@ -3327,6 +3705,35 @@ def token_utils_script():
                 if self.record_id:
                     update_saved_token(self.record_id, device_vendor_id=self.device_vendor_id)
             return self.device_vendor_id
+
+        def _ensure_client_launch_id(self):
+            """V0.0.19: per-account client_launch_id (uuid4), generated and
+            persisted on the record on first need like device_vendor_id."""
+            if not self.client_launch_id:
+                self.client_launch_id = str(uuid.uuid4())
+                if self.record_id:
+                    update_saved_token(self.record_id, client_launch_id=self.client_launch_id)
+            return self.client_launch_id
+
+        def get_tls_rest_session(self):
+            """V0.0.19: the account's persistent curl_cffi AsyncSession (lazy;
+            its cookie jar persists for this account across REST calls).
+            Recreated when its impersonate target was marked unsupported.
+            Returns (session, target) or (None, None) without curl_cffi."""
+            bad = runtime_state.get("bad_tls_targets") or set()
+            if self.tls_rest_session is not None and self.tls_rest_target in bad:
+                safe_create_task(_close_tls_rest_session(self.tls_rest_session))
+                self.tls_rest_session = None
+                self.tls_rest_target = None
+            if self.tls_rest_session is None:
+                self.tls_rest_session, self.tls_rest_target = _new_tls_rest_session()
+            return self.tls_rest_session, self.tls_rest_target
+
+        async def close_tls_rest_session(self):
+            sess = self.tls_rest_session
+            self.tls_rest_session = None
+            self.tls_rest_target = None
+            await _close_tls_rest_session(sess)
 
         # ---- gateway handshake ----
         async def _send_login(self, gateway_ws):
@@ -3339,15 +3746,20 @@ def token_utils_script():
                 })
             else:
                 self._sent_identify = True
-                vendor_id = self._ensure_device_vendor_id() if self.platform == "mobile" else None
+                vendor_id = self._ensure_device_vendor_id() if self.platform in ANDROID_PLATFORMS else None
+                # V0.0.19: modern IDENTIFY (VC Manager): capabilities 30717,
+                # client_state, per-account client_launch_id in properties.
                 await gateway_ws.send_json({
                     "op": 2,
                     "d": {
                         "token": self.token,
-                        "capabilities": 16381,
-                        "properties": build_identify_properties(self.platform, vendor_id),
+                        "capabilities": 30717,
+                        "properties": build_identify_properties(
+                            self.platform, vendor_id, self._ensure_client_launch_id()
+                        ),
                         "presence": self._presence_payload(),
                         "compress": False,
+                        "client_state": {"guild_versions": {}},
                     },
                 })
             self._start_login_timeout(gateway_ws)
@@ -3522,9 +3934,15 @@ def token_utils_script():
                 # connect is retried once with the next pick.
                 proxy_id, proxy_url = pick_proxy(self.proxy_id)
                 proxy_retried = False
+                ws_headers = {"User-Agent": get_client_profile(self.platform)["user_agent"]}
+                if self.platform not in ANDROID_PLATFORMS:
+                    # V0.0.19: desktop/web open the gateway from the
+                    # discord.com origin, like the real clients. The Android
+                    # app (mobile/VR) sends no Origin.
+                    ws_headers["Origin"] = "https://discord.com"
                 for gateway_base in gateway_bases:
                     gateway_base = self._normalise_gateway_base(gateway_base)
-                    gateway_url = f"{gateway_base.rstrip('/')}/?v=10&encoding=json"
+                    gateway_url = f"{gateway_base.rstrip('/')}/{GATEWAY_QUERY}"
                     while True:
                         connect_kwargs = {}
                         if proxy_url:
@@ -3537,7 +3955,7 @@ def token_utils_script():
                                     autoclose=True,
                                     autoping=True,
                                     max_msg_size=0,
-                                    headers={"User-Agent": get_client_profile(self.platform)["user_agent"]},
+                                    headers=ws_headers,
                                     ssl=build_tls_context(self.tls_profile),
                                     **connect_kwargs,
                                 ),
@@ -3859,6 +4277,7 @@ def token_utils_script():
             if self.http_session and not self.http_session.closed:
                 await self.http_session.close()
             self.http_session = None
+            await self.close_tls_rest_session()
             self.conn_status = "Closed"
             self._parking = False
 
@@ -4007,7 +4426,10 @@ def token_utils_script():
         # REST pre-verify, exactly like VC Manager: GET /users/@me before saving
         # or opening the gateway. The real username/avatar come from the payload.
         _popup_progress(popup_id, "Verifying with Discord...")
-        ok, payload, verr = await verify_token(token)
+        # V0.0.19: the account's client_launch_id is born here so the verify
+        # and the later IDENTIFY carry the same one.
+        launch_id = str(uuid.uuid4())
+        ok, payload, verr = await verify_token(token, client_launch_id=launch_id)
         if not ok:
             _popup_error(popup_id, verr)
             tab.toast("Token rejected", verr, "ERROR")
@@ -4029,6 +4451,7 @@ def token_utils_script():
                 outcome = "duplicate"
             else:
                 record = build_record(token, payload)
+                record["client_launch_id"] = launch_id
                 tokens.append(record)
                 if not save_tokens(data):
                     outcome = "save_failed"
@@ -4078,7 +4501,8 @@ def token_utils_script():
             if verified_count > 0:
                 await asyncio.sleep(0.35)
             verified_count += 1
-            ok, payload, _ = await verify_token(token)
+            launch_id = str(uuid.uuid4())
+            ok, payload, _ = await verify_token(token, client_launch_id=launch_id)
             if not ok or not isinstance(payload, dict):
                 skipped += 1
                 continue
@@ -4089,7 +4513,9 @@ def token_utils_script():
             if user_id and (user_id in existing_users or user_id in new_users):
                 skipped += 1
                 continue
-            new_records.append(build_record(token, payload))
+            new_record = build_record(token, payload)
+            new_record["client_launch_id"] = launch_id
+            new_records.append(new_record)
             if user_id:
                 new_users.add(user_id)
             existing_tokens.add(token)
@@ -4171,6 +4597,19 @@ def token_utils_script():
         safe_create_task(_do_delete(popup_id, account_id))
 
     # ==================== CUSTOM STATUS CALLBACK ====================
+    def _account_rest_kwargs(tid, record):
+        """V0.0.19: the account's client_launch_id and its persistent curl_cffi
+        REST session (when it has a live AccountSession) for a REST call."""
+        session = sessions.get(str(tid or ""))
+        if session is not None:
+            tls_sess, tls_target = session.get_tls_rest_session()
+            return {
+                "client_launch_id": session._ensure_client_launch_id(),
+                "tls_session": tls_sess,
+                "tls_target": tls_target,
+            }
+        return {"client_launch_id": str(record.get("client_launch_id") or "") or None}
+
     async def _do_set_custom_status(popup_id, account_id, emoji, custom_emoji, text):
         tid = str(account_id or "")
         record = find_token(load_tokens(), tid)
@@ -4201,6 +4640,7 @@ def token_utils_script():
                 device_vendor_id=str(record.get("device_vendor_id") or "") or None,
                 tls_profile=normalize_tls_profile(record.get("tls_profile")),
                 proxy_id=str(record.get("proxy_id") or ""),
+                **_account_rest_kwargs(tid, record),
             )
         except Exception as error:
             print(f"{LOG_PREFIX} Could not apply custom status for {record.get('name')}: {error}", type_="ERROR")
@@ -4263,6 +4703,7 @@ def token_utils_script():
                     device_vendor_id=str(record.get("device_vendor_id") or "") or None,
                     tls_profile=normalize_tls_profile(record.get("tls_profile")),
                     proxy_id=str(record.get("proxy_id") or ""),
+                    **_account_rest_kwargs(tid, record),
                 )
             except Exception as error:
                 ok, status_code, err = False, 0, str(error)
@@ -4901,7 +5342,7 @@ def token_utils_script():
                 body.textContent = message;
                 body.style.cssText = 'font-size:13px;color:#cbd5e1;margin:10px 0 18px;line-height:1.45';
                 const row = document.createElement('div');
-                row.style.cssText = 'display:flex;gap:10px;justify-content:flex-end';
+                row.style.cssText = 'display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap';
                 const dismiss = document.createElement('button');
                 dismiss.textContent = 'Later';
                 dismiss.style.cssText = 'padding:8px 14px;border-radius:10px;border:1px solid rgba(255,255,255,.14);background:transparent;color:#e5e7eb;font-weight:700;cursor:pointer';
@@ -4911,9 +5352,59 @@ def token_utils_script():
                 link.href = url;
                 link.target = '_blank';
                 link.rel = 'noopener noreferrer';
-                link.style.cssText = 'padding:8px 14px;border-radius:10px;background:linear-gradient(135deg,#5865f2,#4752c4);color:#fff;font-weight:700;text-decoration:none';
-                row.append(dismiss, link);
-                dialog.append(tag, heading, body, row);
+                link.style.cssText = 'padding:8px 14px;border-radius:10px;border:1px solid rgba(255,255,255,.14);background:transparent;color:#e5e7eb;font-weight:700;text-decoration:none';
+                /* V0.0.19: 1-click updater (mirrors VC Manager's Update Now popup).
+                   Python downloads, validates, compiles, backs up and atomically
+                   replaces the script, then reports back via __ntuUpdateResult. */
+                const status = document.createElement('div');
+                status.style.cssText = 'font-size:12px;color:#94a3b8;min-height:16px;margin:-8px 0 12px;line-height:1.4';
+                status.hidden = true;
+                const install = document.createElement('button');
+                install.textContent = 'Update Now';
+                install.style.cssText = 'padding:8px 14px;border-radius:10px;border:0;background:linear-gradient(135deg,#5865f2,#4752c4);color:#fff;font-weight:700;cursor:pointer';
+                let updateTimer = null;
+                const finish = (ok, text) => {
+                    if (updateTimer) { clearTimeout(updateTimer); updateTimer = null; }
+                    status.hidden = false;
+                    if (ok) {
+                        status.style.color = '#4ade80';
+                        status.textContent = text || 'Update installed. Reload the script in Nighty.';
+                        install.textContent = 'Updated';
+                        install.disabled = true;
+                        install.style.cursor = 'default';
+                    } else {
+                        status.style.color = '#fca5a5';
+                        status.textContent = text || 'Update failed. Try Open repository instead.';
+                        install.textContent = 'Retry';
+                        install.disabled = false;
+                        install.style.cursor = 'pointer';
+                    }
+                };
+                window.__ntuUpdateResult = (resultToken, ok, text) => {
+                    if (resultToken !== token || !document.body.contains(dialog)) return;
+                    finish(!!ok, text);
+                };
+                install.onclick = () => {
+                    if (install.disabled) return;
+                    install.disabled = true;
+                    install.style.cursor = 'default';
+                    install.textContent = 'Downloading...';
+                    status.hidden = false;
+                    status.style.color = '#94a3b8';
+                    status.textContent = 'Downloading update from GitHub...';
+                    let sent = false;
+                    try {
+                        const api = window.pywebview && window.pywebview.api;
+                        if (api && typeof api.customCallback === 'function') {
+                            api.customCallback('token_utils_run_update', token);
+                            sent = true;
+                        }
+                    } catch (e) {}
+                    if (!sent) { finish(false, 'Could not reach Token Utils. Try Open repository instead.'); return; }
+                    updateTimer = setTimeout(() => finish(false, 'The update did not answer in time. Try again.'), 90000);
+                };
+                row.append(dismiss, link, install);
+                dialog.append(tag, heading, body, status, row);
                 document.body.append(dialog);
                 document.addEventListener('keydown', onKey);
                 requestAnimationFrame(() => requestAnimationFrame(() => dialog.classList.add('ntu-in')));
@@ -4933,6 +5424,151 @@ def token_utils_script():
     def _version_tuple(value):
         parts = [int(part) for part in re.findall(r"\d+", str(value or ""))[:3]]
         return tuple((parts + [0, 0, 0])[:3])
+
+    # ==================== 1-CLICK UPDATER (V0.0.19) ====================
+    # Ported from VC Manager (_locate_current_script_file / _apply_script_update).
+    # Only runs when the user clicks "Update Now" on the update card. The
+    # downloaded file is never executed here: it is checked for our markers,
+    # must carry a newer SCRIPT_VERSION, must compile, and only then replaces
+    # the script file (backup first, atomic .tmp + os.replace). Nighty runs it
+    # on the next reload.
+    UPDATE_MAX_BYTES = 5 * 1024 * 1024
+    UPDATE_MARKERS = ("@nightyScript(", "def token_utils_script():", "xmimiez/NightyTokenUtils")
+
+    def _locate_current_script_file():
+        """This script's file in Nighty's scripts folder: __file__ when Nighty
+        provides it, else the scripts-folder .py carrying our markers (the one
+        with our exact SCRIPT_VERSION first)."""
+        try:
+            scripts_root = Path(getScriptsPath()).resolve()
+        except Exception:
+            return None
+        if not scripts_root.is_dir():
+            return None
+        cur_file = globals().get("__file__")
+        if cur_file:
+            try:
+                p = Path(cur_file).resolve()
+                if p.is_file() and p.suffix.lower() == ".py" and p.parent == scripts_root:
+                    return p
+            except Exception:
+                pass
+        fallback = None
+        for cand in sorted(scripts_root.glob("*.py")):
+            try:
+                rp = cand.resolve()
+                if rp.parent != scripts_root or not rp.is_file():
+                    continue
+                head = rp.read_text(encoding="utf-8", errors="ignore")
+                if "def token_utils_script():" not in head or "xmimiez/NightyTokenUtils" not in head:
+                    continue
+                if f'SCRIPT_VERSION = "{SCRIPT_VERSION}"' in head or f"SCRIPT_VERSION = '{SCRIPT_VERSION}'" in head:
+                    return rp
+                if fallback is None:
+                    fallback = rp
+            except Exception:
+                continue
+        return fallback
+
+    async def _apply_script_update():
+        """Download, validate, compile, back up, atomically replace.
+        Returns {"ok": bool, "message": str[, "version": str]}."""
+        if runtime_state.get("update_inflight"):
+            return {"ok": False, "message": "An update is already running."}
+        runtime_state["update_inflight"] = True
+        try:
+            import shutil
+            target_path = _locate_current_script_file()
+            if target_path is None:
+                return {
+                    "ok": False,
+                    "message": "Could not locate tokenutils.py in Nighty's scripts folder. Download it from the repository instead.",
+                }
+            timeout = aiohttp.ClientTimeout(total=30)
+            headers = {"User-Agent": f"Nighty-Token-Utils/{SCRIPT_VERSION}"}
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.get(VERSION_SOURCE, allow_redirects=False) as response:
+                    if response.status != 200:
+                        return {"ok": False, "message": f"GitHub returned HTTP {response.status}. Try again later."}
+                    new_bytes = await response.content.read(UPDATE_MAX_BYTES + 1)
+            if len(new_bytes) > UPDATE_MAX_BYTES:
+                return {"ok": False, "message": "Downloaded file is unexpectedly large. Update cancelled."}
+            try:
+                new_source = new_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                return {"ok": False, "message": "Downloaded file is not valid UTF-8. Update cancelled."}
+            if any(marker not in new_source for marker in UPDATE_MARKERS):
+                return {"ok": False, "message": "Downloaded file did not match Token Utils markers. Update cancelled."}
+            m_ver = re.search(r'^\s*SCRIPT_VERSION\s*=\s*["\']([^"\']+)["\']', new_source, re.MULTILINE)
+            if not m_ver:
+                return {"ok": False, "message": "Could not read the version from the downloaded script. Update cancelled."}
+            dl_ver = m_ver.group(1).strip()
+            if _version_tuple(dl_ver) <= _version_tuple(SCRIPT_VERSION):
+                return {"ok": False, "message": f"You already have V{SCRIPT_VERSION} (remote is V{dl_ver})."}
+            try:
+                compile(new_source, "<token_utils_update>", "exec")
+            except (SyntaxError, ValueError) as syn_err:
+                return {
+                    "ok": False,
+                    "message": f"Downloaded script failed the syntax check ({getattr(syn_err, 'msg', syn_err)}). Update cancelled.",
+                }
+
+            # Backup in scripts/json/ as .bak so Nighty never loads it as a script.
+            try:
+                backup_dir = TOKENS_PATH.parent
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                safe_old = re.sub(r"[^A-Za-z0-9._-]+", "_", SCRIPT_VERSION)
+                shutil.copy2(target_path, backup_dir / f"tokenutils_v{safe_old}.py.bak")
+            except Exception as bak_err:
+                print(f"{LOG_PREFIX} Could not write the pre-update backup: {bak_err}", type_="ERROR")
+
+            tmp_path = target_path.with_name(f".{target_path.stem}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                with open(tmp_path, "wb") as handle:
+                    handle.write(new_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_path, target_path)
+            except Exception as write_err:
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except Exception:
+                    pass
+                print(f"{LOG_PREFIX} Failed to write the updated script: {write_err}", type_="ERROR")
+                return {"ok": False, "message": "Could not overwrite the script file. Check folder permissions."}
+
+            message = f"Updated {target_path.name} to V{dl_ver}. Reload the script in Nighty (or restart Nighty) to apply."
+            print(f"{LOG_PREFIX} {message}", type_="SUCCESS")
+            tab.toast("Update installed", message, "SUCCESS")
+            return {"ok": True, "message": message, "version": dl_ver}
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            print(f"{LOG_PREFIX} Update failed: {type(error).__name__}: {error}", type_="ERROR")
+            return {"ok": False, "message": "Download failed. Check your connection or open the repository."}
+        finally:
+            runtime_state["update_inflight"] = False
+
+    async def _run_update_and_report(token):
+        result = await _apply_script_update()
+        try:
+            evaluate_js(
+                "(function(){if(typeof window.__ntuUpdateResult==='function')window.__ntuUpdateResult("
+                + json.dumps(str(token or "")) + ","
+                + ("true" if result.get("ok") else "false") + ","
+                + json.dumps(str(result.get("message") or "")) + ");})();"
+            )
+        except Exception:
+            pass
+        if not result.get("ok"):
+            tab.toast("Update failed", str(result.get("message") or "Update failed."), "ERROR")
+
+    def token_utils_run_update(token=""):
+        """Update card "Update Now" -> download + replace the script file."""
+        # The click proves the card rendered: drop its inline fallback.
+        token_utils_notice_rendered(token)
+        safe_create_task(_run_update_and_report(token))
 
     async def check_update():
         """Read SCRIPT_VERSION from the repo's main branch. Never runs remote code."""
@@ -4955,7 +5591,7 @@ def token_utils_script():
                                 show_update_notice(
                                     "Update available",
                                     f"Installed: V{SCRIPT_VERSION}. Available: V{latest}. "
-                                    "Replace tokenutils.py and reload it in Nighty.",
+                                    "Use Update Now (or replace tokenutils.py), then reload the script in Nighty.",
                                 )
                             return
         except (OSError, asyncio.TimeoutError, ValueError, aiohttp.ClientError):
@@ -5079,6 +5715,7 @@ def token_utils_script():
             token_utils_set_status_all,
             token_utils_notice_rendered,
             token_utils_add_proxies,
+            token_utils_run_update,
         ):
             try:
                 callback_store.register(callback)
