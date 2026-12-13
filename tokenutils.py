@@ -1,7 +1,7 @@
-# Token Utils V0.0.20 -multi-account session/presence manager for Nighty
+# Token Utils V0.2.0 - multi-account session/presence manager for Nighty
 # by Mime | <@957164619061932045>
 
-# --- V0.0.20 ---
+# --- V0.2.0 ---
 # - Updater version-verification before write (ported from VC Manager 5.3):
 #   "Update Now" refuses to write unless the downloaded SCRIPT_VERSION equals
 #   the version the update card announced ("Expected vX but GitHub served vY").
@@ -282,7 +282,7 @@ def token_utils_script():
 
     import aiohttp
 
-    SCRIPT_VERSION = "0.0.20"
+    SCRIPT_VERSION = "0.2.0"
     PROJECT_URL = "https://github.com/xmimiez/NightyTokenUtils"
     VERSION_SOURCE = "https://raw.githubusercontent.com/xmimiez/NightyTokenUtils/main/tokenutils.py"
     # V0.0.19: API v9 (the version the real Discord clients use) for REST and
@@ -5281,7 +5281,7 @@ def token_utils_script():
     update_button = hero_card.create_ui_element(UI.Button, label="Dismiss", color="default", variant="bordered", full_width=True, visible=False)
     fallback_notices = {}
     pending_notices = set()
-    # V0.0.20: notice token -> version the update card announced. Kept apart
+    # V0.2.0: notice token -> version the update card announced. Kept apart
     # from pending_notices (that set is emptied once the card renders), so
     # "Update Now" can still verify the download against it.
     notice_versions = {}
@@ -5521,7 +5521,7 @@ def token_utils_script():
             if not m_ver:
                 return {"ok": False, "message": "Could not read the version from the downloaded script. Update cancelled."}
             dl_ver = m_ver.group(1).strip()
-            # V0.0.20 (ported from VC Manager 5.3): verify before any write.
+            # V0.2.0 (ported from VC Manager 5.3): verify before any write.
             if expected_version and dl_ver != str(expected_version).strip():
                 return {"ok": False, "message": f"Expected v{expected_version} but GitHub served v{dl_ver}. Reload and try again."}
             if _version_tuple(dl_ver) <= _version_tuple(SCRIPT_VERSION):
@@ -5642,7 +5642,7 @@ def token_utils_script():
     add_token_button = manage_card.create_ui_element(UI.Button, label="Add Token", color="primary", variant="solid", full_width=True)
     add_multi_button = manage_card.create_ui_element(UI.Button, label="Add Multiple", color="default", variant="bordered", full_width=True)
     refresh_button = manage_card.create_ui_element(UI.Button, label="Refresh", color="default", variant="flat", full_width=True)
-    # V0.0.20: account metadata export (after Refresh, so ntuCardPager.natives
+    # V0.2.0: account metadata export (after Refresh, so ntuCardPager.natives
     # hides them on page 2 with the other page-1 natives).
     export_csv_button = manage_card.create_ui_element(UI.Button, label="Export CSV", color="default", variant="bordered", full_width=True)
     export_json_button = manage_card.create_ui_element(UI.Button, label="Export JSON", color="default", variant="flat", full_width=True)
@@ -5689,7 +5689,7 @@ def token_utils_script():
 
     refresh_button.onClick = on_refresh
 
-    # ---------- account metadata export (V0.0.20) ----------
+    # ---------- account metadata export (V0.2.0) ----------
     # Metadata only: the token value, session ids, device/launch ids and user
     # ids are NEVER exported. Files land in scripts/json/ next to the tokens
     # file / updater backups.
